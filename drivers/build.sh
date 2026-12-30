@@ -43,7 +43,7 @@ $F -c drivers/camera/camera.cc -o $T/camera.o; $L -soname libdistributed_camera_
 
 # small programs: hdfload asks for the camera host at every start, msh_zone keeps time zone and battery, msh_follow the network
 printf '.text\n.globl _start\n_start: mov x29,#0\nmov x30,#0\nldr x1,[sp]\nadd x2,sp,#8\nadrp x0,main\nadd x0,x0,:lo12:main\nmov x3,#0\nmov x4,#0\nmov x5,#0\nbl __libc_start_main\n' > $T/start.s; clang -target aarch64-linux-musl -c $T/start.s -o $T/start.o
-program() { clang $H -O1 -fPIC -Wall -Wno-empty-body -c drivers/helpers/$1.c -o $T/$1.o; $LINK -pie -dynamic-linker /lib/ld-musl-aarch64.so.1 $T/start.o $T/$1.o $3 $S/lib/libc.so -o build/$2; }
+program() { clang $H -Iprotocol -O1 -fPIC -Wall -Wno-empty-body -c drivers/helpers/$1.c -o $T/$1.o; $LINK -pie -dynamic-linker /lib/ld-musl-aarch64.so.1 $T/start.o $T/$1.o $3 $S/lib/libc.so -o build/$2; }
 program hdfload hdfload $T/libhdi.z.so; program zone msh_zone; program follow msh_follow
 
 # the developer mode's switch, and what the firmware's own recovery program finds instead of a device

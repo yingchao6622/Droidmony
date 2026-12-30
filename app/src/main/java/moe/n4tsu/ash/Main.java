@@ -12,7 +12,7 @@ import java.util.*;
 /** Starts HarmonyOS' init in the runtime (libmsh.so, an ordinary program in the app's library folder) and shows its screen (libscreen.so). */
 public class Main extends Activity implements SurfaceHolder.Callback, View.OnTouchListener {
   static { System.loadLibrary("screen"); System.loadLibrary("cam"); }
-  static native int listen(long magic); static native void surface(Object surface, int w, int h, int hz, int dpi, int panelW, int panelH, int rotation); static native long frames(); static native int asleep(); static native int brightness(); static native void cameras(String look); static native void forget(); static native void lies(int degrees); static native long hold(boolean asleep); static native void shot(long held, int[] to, int w, int h); static native long pulse(); static native void unseen(boolean on); static native int vibNext(int[] out, int cap); static native void senCatalog(int[] types, float[] ranges, float[] res, float[] powers, int[] minUs, int[] maxUs, int count); static native int senNext(int[] out); static native void senEvent(int type, long ts, int acc, float v0, float v1, float v2, float v3, int count); static native int wifiNext(byte[] out, int cap); static native void wifiDone(int id, int res);
+  static native int listen(long magic); static native void surface(Object surface, int w, int h, int hz, int dpi, int panelW, int panelH, int rotation); static native long frames(); static native int asleep(); static native int brightness(); static native void cameras(String look); static native void forget(); static native void lies(int degrees); static native long hold(boolean asleep); static native void shot(long held, int[] to, int w, int h); static native long pulse(); static native void unseen(boolean on); static native int vibNext(int[] out, int cap); static native void senCatalog(int[] types, float[] ranges, float[] res, float[] powers, int[] minUs, int[] maxUs, int count); static native int senNext(int[] out); static native void senEvent(int type, long ts, int acc, float v0, float v1, float v2, float v3, int count); static native int wifiNext(byte[] out, int cap); static native void wifiDone(int id, int res); static native int volumeNext(long[] out);
   static android.content.Context appCtx;
   static int torch(int cam, float level) {
     try {
@@ -130,10 +130,11 @@ public class Main extends Activity implements SurfaceHolder.Callback, View.OnTou
     vibStart();
     sensorsInit();
     wifiStart();
+    volStart();
     go(); }
   final java.util.concurrent.CountDownLatch answered = new java.util.concurrent.CountDownLatch(1); public void onRequestPermissionsResult(int c, String[] p, int[] r) { answered.countDown(); }
   /** The last picture, small, for the list of containers: made when HarmonyOS' screen is left, goes to sleep or is switched off, never in between. */
-  SurfaceView view; protected void onResume() { super.onResume(); pip(); }
+  SurfaceView view; protected void onResume() { super.onResume(); pip(); if (volOn) volReadAndPush(this, true); }
   protected void onPause() { super.onPause(); keep(false); }
   void keep(boolean asleep) { if (width == 0 || frames() == 0 || rec != null && rec.official) return; long q = hold(asleep); if (q == 0) return; int ww = panelW, hh = panelH; double k = Math.min(1, 720.0 / Math.max(ww, hh)); int w = (int) (ww * k), n = (int) (hh * k);
     new Thread(() -> { int[] p = new int[w * n]; shot(q, p, w, n); long sum = 0; for (int i = 0; i < p.length; i += 7) sum += (p[i] >> 16 & 255) + (p[i] >> 8 & 255) + (p[i] & 255); if (sum / (p.length / 7 + 1) < 6) return; /* black: the one before says more */
@@ -175,12 +176,16 @@ public class Main extends Activity implements SurfaceHolder.Callback, View.OnTou
       }));
     }
   };
-  protected void onStart() { super.onStart(); way(); follow(); sky(); pip(); getContentResolver().registerContentObserver(android.provider.Settings.System.getUriFor("screen_brightness"), false, sky); synchronized (turnOf) { now = this; seen = true; }
+  protected void onStart() { super.onStart(); way(); follow(); sky(); pip(); getContentResolver().registerContentObserver(android.provider.Settings.System.getUriFor("screen_brightness"), false, sky);
+    android.content.IntentFilter vf = new android.content.IntentFilter("android.media.VOLUME_CHANGED_ACTION");
+    if (android.os.Build.VERSION.SDK_INT >= 33) registerReceiver(volRecv, vf, android.content.Context.RECEIVER_EXPORTED); else registerReceiver(volRecv, vf);
+    synchronized (turnOf) { now = this; seen = true; }
     getSystemService(DisplayManager.class).registerDisplayListener(displays, h);
     if (orientation != null && orientation.canDetectOrientation()) orientation.enable();
   }
   protected void onStop() {
     getContentResolver().unregisterContentObserver(sky);
+    try { unregisterReceiver(volRecv); } catch (IllegalArgumentException e) { }
     if (orientation != null) orientation.disable();
     getSystemService(DisplayManager.class).unregisterDisplayListener(displays);
     super.onStop(); synchronized (turnOf) { seen = false; }
@@ -594,5 +599,158 @@ public class Main extends Activity implements SurfaceHolder.Callback, View.OnTou
     t.setDaemon(true);
     t.start();
   }
-  protected void onDestroy() { super.onDestroy(); if (isFinishing()) { senStopAll(); if (net != null) net.close(); ShizukuBridge.unbind(); if (senThread != null) { senThread.quitSafely(); senThread = null; } if (vibDev != null) try { vibDev.cancel(); } catch (RuntimeException e) { } if (monitor != null) monitor.end(); Running.end(this); synchronized (Main.class) { turn++; } if (init != null) init.destroyForcibly(); if (helper != null) helper.destroyForcibly(); left(true); android.os.Process.killProcess(android.os.Process.myPid()); } }
+  static final droidmony.VolumeSync volSync = new droidmony.VolumeSync();
+  static volatile boolean volOn;
+  static HandlerThread volWriteThread;
+  static Handler volWriteHandler;
+  static final Object volWriteLock = new Object();
+  static droidmony.VolumeSync.ToAndroid volPendingAndroid;
+  static droidmony.VolumeSync.ToHarmony volPendingHarmony;
+  static boolean volWriteScheduled;
+  static int volLastWrittenSession;
+  static int volLastWrittenSeq;
+  final android.content.BroadcastReceiver volRecv = new android.content.BroadcastReceiver() {
+    public void onReceive(android.content.Context c, android.content.Intent i) {
+      volReadAndPush(c, false);
+    }
+  };
+  static droidmony.VolumeSync.Range volRange(android.media.AudioManager am) {
+    int min = android.os.Build.VERSION.SDK_INT >= 28 ? am.getStreamMinVolume(android.media.AudioManager.STREAM_MUSIC) : 0;
+    int max = Math.max(min, am.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC));
+    return new droidmony.VolumeSync.Range(min, max);
+  }
+  static void volScheduleDrain(android.content.Context ctx) {
+    Handler wh = volWriteHandler;
+    if (wh == null || ctx == null) return;
+    final android.content.Context app = ctx.getApplicationContext();
+    synchronized (volWriteLock) {
+      if (volWriteScheduled) return;
+      volWriteScheduled = true;
+    }
+    wh.post(() -> {
+      while (true) {
+        droidmony.VolumeSync.ToAndroid ta;
+        droidmony.VolumeSync.ToHarmony th;
+        synchronized (volWriteLock) {
+          ta = volPendingAndroid;
+          volPendingAndroid = null;
+          th = volPendingHarmony;
+          volPendingHarmony = null;
+          if (ta == null && th == null) { volWriteScheduled = false; return; }
+        }
+        if (ta != null) {
+          try {
+            android.media.AudioManager am = app.getSystemService(android.media.AudioManager.class);
+            if (am != null && !am.isVolumeFixed()) {
+              droidmony.VolumeSync.Range range = volRange(am);
+              int target = Math.max(range.getMin(), Math.min(range.getMax(), ta.getIndex()));
+              am.setStreamVolume(android.media.AudioManager.STREAM_MUSIC, target, 0);
+              if (ta.getMute() && !am.isStreamMute(android.media.AudioManager.STREAM_MUSIC)) {
+                am.adjustStreamVolume(android.media.AudioManager.STREAM_MUSIC, android.media.AudioManager.ADJUST_MUTE, 0);
+              } else if (!ta.getMute() && am.isStreamMute(android.media.AudioManager.STREAM_MUSIC)) {
+                am.adjustStreamVolume(android.media.AudioManager.STREAM_MUSIC, android.media.AudioManager.ADJUST_UNMUTE, 0);
+              }
+            }
+          } catch (Exception e) {
+            android.util.Log.w("msh", "volume apply", e);
+          }
+        }
+        if (th != null) {
+          Main m = now;
+          if (m != null && m.root != null) {
+            try {
+              if (th.getSession() == volLastWrittenSession && th.getSeq() <= volLastWrittenSeq) continue;
+              File d = new File(m.root, "dev/msh");
+              d.mkdirs();
+              File tmp = new File(d, "volume.tmp");
+              File dst = new File(d, "volume");
+              put(tmp, th.getSession() + " " + th.getSeq() + " " + th.getValue() + " " + (th.getMute() ? 1 : 0) + "\n");
+              if (tmp.renameTo(dst)) {
+                volLastWrittenSession = th.getSession();
+                volLastWrittenSeq = th.getSeq();
+              } else {
+                tmp.delete();
+                android.util.Log.w("msh", "volume atomic rename failed");
+              }
+            } catch (Exception e) {
+              android.util.Log.w("msh", "volume write", e);
+            }
+          }
+        }
+      }
+    });
+  }
+  static void volWriteHarmony(droidmony.VolumeSync.ToHarmony w) {
+    if (w == null) return;
+    Main m = now;
+    if (m == null) return;
+    synchronized (volWriteLock) {
+      if (volPendingHarmony == null
+          || w.getSession() != volPendingHarmony.getSession()
+          || w.getSeq() > volPendingHarmony.getSeq()) {
+        volPendingHarmony = w;
+      }
+    }
+    volScheduleDrain(m);
+  }
+  static void volReadAndPush(android.content.Context ctx, boolean resume) {
+    if (ctx == null) return;
+    android.media.AudioManager am = ctx.getSystemService(android.media.AudioManager.class);
+    if (am == null) return;
+    try {
+      droidmony.VolumeSync.Range range = volRange(am);
+      int idx = am.getStreamVolume(android.media.AudioManager.STREAM_MUSIC);
+      boolean mute = am.isStreamMute(android.media.AudioManager.STREAM_MUSIC) || (range.getMin() == 0 && idx == 0);
+      boolean fixed = am.isVolumeFixed();
+      droidmony.VolumeSync.ToHarmony out;
+      synchronized (volSync) {
+        out = resume ? volSync.onResume(idx, mute, range, fixed) : volSync.onAndroid(idx, mute, range, fixed);
+      }
+      volWriteHarmony(out);
+    } catch (Exception e) {
+      android.util.Log.w("msh", "volume read", e);
+    }
+  }
+  static void volPostAndroid(android.content.Context ctx, droidmony.VolumeSync.ToAndroid cmd) {
+    if (cmd == null || ctx == null) return;
+    synchronized (volWriteLock) {
+      volPendingAndroid = cmd;
+    }
+    volScheduleDrain(ctx);
+  }
+  void volStart() {
+    synchronized (Main.class) { if (volOn) return; volOn = true; }
+    volWriteThread = new HandlerThread("msh-vol-write");
+    volWriteThread.start();
+    volWriteHandler = new Handler(volWriteThread.getLooper());
+    volReadAndPush(this, true);
+    Thread t = new Thread(() -> {
+      long[] ev = new long[7];
+      while (true) {
+        if (volumeNext(ev) < 7) continue;
+        int kind = (int) ev[0], sess = (int) ev[1], seq = (int) ev[2];
+        int min = (int) ev[3], max = (int) ev[4], val = (int) ev[5];
+        boolean mute = ev[6] != 0;
+        droidmony.VolumeSync.Kind k = kind == 1 ? droidmony.VolumeSync.Kind.READY
+            : kind == 2 ? droidmony.VolumeSync.Kind.ACK
+            : kind == 3 ? droidmony.VolumeSync.Kind.CHANGED
+            : kind == 4 ? droidmony.VolumeSync.Kind.ERROR : null;
+        if (k == null) continue;
+        droidmony.VolumeSync.Range hRange = max >= min ? new droidmony.VolumeSync.Range(min, max) : null;
+        droidmony.VolumeSync.Result res;
+        synchronized (volSync) {
+          if (k == droidmony.VolumeSync.Kind.READY) {
+            volSync.reset(sess);
+          }
+          res = volSync.onHarmony(sess, k, seq, val, mute, hRange);
+        }
+        Main m = now;
+        if (m != null && res.getToAndroid() != null) volPostAndroid(m, res.getToAndroid());
+        if (res.getToHarmony() != null) volWriteHarmony(res.getToHarmony());
+      }
+    }, "msh-vol-cmd");
+    t.setDaemon(true);
+    t.start();
+  }
+  protected void onDestroy() { super.onDestroy(); if (isFinishing()) { senStopAll(); if (net != null) net.close(); ShizukuBridge.unbind(); if (senThread != null) { senThread.quitSafely(); senThread = null; } if (volWriteThread != null) { volWriteThread.quitSafely(); volWriteThread = null; volWriteHandler = null; } if (vibDev != null) try { vibDev.cancel(); } catch (RuntimeException e) { } if (monitor != null) monitor.end(); Running.end(this); synchronized (Main.class) { turn++; } if (init != null) init.destroyForcibly(); if (helper != null) helper.destroyForcibly(); left(true); android.os.Process.killProcess(android.os.Process.myPid()); } }
 }
