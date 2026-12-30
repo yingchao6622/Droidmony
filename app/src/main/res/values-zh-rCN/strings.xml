@@ -585,6 +585,13 @@
     <string name="name_of_the_wi_fi">Wi-Fi名称</string>
     <string name="shizuku_not_installed">未安装</string>
     <string name="shizuku_not_running">未运行</string>
+    <string name="root_mode">Root 加速</string>
+    <string name="root_mode_note">默认关闭的可选增强，仅在已获取 Root 权限时生效，对无 Root 使用无影响。</string>
+    <string name="root_boost">调度与 GPU 加速</string>
+    <string name="root_boost_note">使用 uclamp、nice、大小核亲和与触控 KGSL 频率托底，切后台自动还原。</string>
+    <string name="root_freeze">后台冻结（实验性）</string>
+    <string name="root_freeze_note">切后台 3 秒后暂停鸿蒙进程（跳过 msh -d 与画中画），切回时自动恢复。</string>
+    <string name="root_unavailable">未获取到 Root 权限。</string>
     <string name="all_in_androids_settings">在Android设置中查看</string>
     <string name="about_droidmony">关于Droidmony</string>
     <string name="runs_harmonyos_own_programs_as">Droidmony将HarmonyOS原本的程序作为Android应用的普通进程运行，不使用虚拟机，也不需要在Android上获取root权限。固件属于HUAWEI，不包含在应用中。本应用并非由HUAWEI开发或认可。</string>

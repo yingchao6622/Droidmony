@@ -551,6 +551,13 @@
     <string name="name_of_the_wi_fi">اسم Wi-Fi</string>
     <string name="shizuku_not_installed">غير مثبّت</string>
     <string name="shizuku_not_running">غير قيد التشغيل</string>
+    <string name="root_mode">تسريع Root</string>
+    <string name="root_mode_note">اختياري ومعطّل افتراضيًا. يتطلب صلاحيات Root ولا يؤثر على الاستخدام بدون Root.</string>
+    <string name="root_boost">تحسين الجدولة وGPU</string>
+    <string name="root_boost_note">يستخدم uclamp وnice وربط الأنوية ورفع حد KGSL عند اللمس مع الاستعادة في الخلفية.</string>
+    <string name="root_freeze">تجميد في الخلفية (تجريبي)</string>
+    <string name="root_freeze_note">يوقف عمليات HarmonyOS مؤقتًا بعد 3 ثوانٍ في الخلفية باستثناء msh -d وPiP.</string>
+    <string name="root_unavailable">صلاحيات Root غير متاحة.</string>
     <string name="all_in_androids_settings">الكل في إعدادات Android</string>
     <string name="about_droidmony">حول Droidmony</string>
     <string name="runs_harmonyos_own_programs_as">يشغّل برامج HarmonyOS الأصلية كعمليات عادية لتطبيق Android؛ دون آلة افتراضية ودون root. الـ firmware خاص بـ HUAWEI وليس جزءًا من التطبيق، والتطبيق غير مطوّر أو معتمد من HUAWEI.</string>

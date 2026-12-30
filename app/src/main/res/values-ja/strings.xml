@@ -583,6 +583,13 @@
     <string name="name_of_the_wi_fi">Wi-Fiの名前</string>
     <string name="shizuku_not_installed">未インストール</string>
     <string name="shizuku_not_running">未起動</string>
+    <string name="root_mode">Root 高速化</string>
+    <string name="root_mode_note">既定ではオフの任意機能です。Root 権限が必要で、非 Root の動作には影響しません。</string>
+    <string name="root_boost">スケジューラと GPU ブースト</string>
+    <string name="root_boost_note">uclamp・nice・CPU アフィニティ・タッチ時の KGSL 周波数底上げを行い、バックグラウンドで復元します。</string>
+    <string name="root_freeze">バックグラウンド凍結（実験的）</string>
+    <string name="root_freeze_note">バックグラウンド移行から 3 秒後に HarmonyOS プロセスを一時停止します（msh -d と PiP は除外）。</string>
+    <string name="root_unavailable">Root 権限を利用できません。</string>
     <string name="all_in_androids_settings">Androidの設定で見る</string>
     <string name="about_droidmony">Droidmonyについて</string>
     <string name="runs_harmonyos_own_programs_as">HarmonyOS本来のプログラムを、Androidアプリの普通のプロセスとして動かします。仮想マシンもAndroidのroot化も使いません。ファームウェアはHUAWEIのもので、アプリには含まれません。HUAWEIが作成・承認したアプリではありません。</string>

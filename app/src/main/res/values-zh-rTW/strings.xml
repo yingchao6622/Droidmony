@@ -547,6 +547,13 @@
     <string name="name_of_the_wi_fi">Wi-Fi 名稱</string>
     <string name="shizuku_not_installed">未安裝</string>
     <string name="shizuku_not_running">未執行</string>
+    <string name="root_mode">Root 加速</string>
+    <string name="root_mode_note">預設關閉的可選增強，僅在已取得 Root 權限時生效，對無 Root 使用無影響。</string>
+    <string name="root_boost">排程與 GPU 加速</string>
+    <string name="root_boost_note">使用 uclamp、nice、大小核親和與觸控 KGSL 頻率托底，切到背景自動還原。</string>
+    <string name="root_freeze">背景凍結（實驗性）</string>
+    <string name="root_freeze_note">切到背景 3 秒後暫停鴻蒙程序（跳過 msh -d 與子母畫面），切回時自動恢復。</string>
+    <string name="root_unavailable">無法取得 Root 權限。</string>
     <string name="all_in_androids_settings">在 Android 設定中檢視</string>
     <string name="about_droidmony">關於 Droidmony</string>
     <string name="runs_harmonyos_own_programs_as">Droidmony 將 HarmonyOS 原本的程式作為 Android 應用程式的普通程序執行，不使用虛擬機，也不需要在 Android 上取得 root 權限。韌體屬於 HUAWEI，不包含在應用程式中。本應用程式並非由 HUAWEI 開發或認可。</string>

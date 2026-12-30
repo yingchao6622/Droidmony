@@ -33,7 +33,7 @@ import kotlinx.coroutines.*
     }
     Page(t(R.string.settings), null, large = true) { p -> Column(p) {
         Surface(Modifier.fillMaxWidth(), RoundedCornerShape(36.dp), MaterialTheme.colorScheme.primaryContainer) { Box(Modifier.padding(24.dp)) { Head("Droidmony", t(R.string.version_settings, v), { Logo(64.dp) }) } }
-        val scope = rememberCoroutineScope(); val new = l.updates.firstOrNull(); Group(t(R.string.update_droidmony)) {
+        val scope = rememberCoroutineScope(); val new = l.updates.firstOrNull(); var rootErr by remember { mutableStateOf(false) }; var rootBusy by remember { mutableStateOf(false) }; Group(t(R.string.update_droidmony)) {
             tap(R.drawable.ic_download, if (new != null) l.t(R.string.droidmony_is_available, new.version) else l.t(R.string.check_for_updates), if (new != null) l.t(R.string.see_what_is_new) else when (l.asked) { Live.Asked.NOT -> null; Live.Asked.BUSY -> l.t(R.string.asking_github); Live.Asked.DONE -> l.t(R.string.this_is_the_newest_version); Live.Asked.FAILED -> l.t(R.string.github_could_not_be_reached) }, enabled = l.asked != Live.Asked.BUSY, end = if (l.asked == Live.Asked.BUSY) ({ Busy() }) else null) { if (new != null) l.news = true else scope.launch { l.check(true) } }
             switch(R.drawable.ic_refresh, l.t(R.string.check_when_the_app_starts), null, s.on(Settings.CHECK)) { Store.app(c, Settings.CHECK, if (it) "1" else "0"); s = Store.app(c) } }
         Group(t(R.string.start)) { switch(R.drawable.ic_play_arrow, t(R.string.start_the_last_container_with), null, s.on(Settings.AUTOSTART)) { Store.app(c, Settings.AUTOSTART, if (it) "1" else "0"); s = Store.app(c) } }
@@ -54,6 +54,37 @@ import kotlinx.coroutines.*
                 }
             }
             tap(R.drawable.ic_settings, l.t(R.string.all_in_androids_settings)) { Limits.details(c) } }
+        Group(t(R.string.root_mode), t(R.string.root_mode_note)) {
+            switch(R.drawable.ic_bolt, l.t(R.string.root_boost), if (rootErr) l.t(R.string.root_unavailable) else l.t(R.string.root_boost_note), s.on(Settings.ROOT_BOOST)) { on ->
+                if (!on) {
+                    rootErr = false
+                    Store.app(c, Settings.ROOT_BOOST, "0")
+                    Store.app(c, Settings.ROOT_FREEZE, "0")
+                    s = Store.app(c)
+                    RootBoost.stop()
+                } else if (!rootBusy) {
+                    rootBusy = true
+                    scope.launch {
+                        val ok = withContext(Dispatchers.IO) { RootBoost.probeRoot() }
+                        rootBusy = false
+                        if (ok) {
+                            rootErr = false
+                            RootBoost.resetFailure()
+                            Store.app(c, Settings.ROOT_BOOST, "1")
+                            s = Store.app(c)
+                        } else {
+                            rootErr = true
+                        }
+                    }
+                }
+            }
+            if (s.on(Settings.ROOT_BOOST)) {
+                switch(R.drawable.ic_battery_full, l.t(R.string.root_freeze), l.t(R.string.root_freeze_note), s.on(Settings.ROOT_FREEZE)) { on ->
+                    Store.app(c, Settings.ROOT_FREEZE, if (on) "1" else "0")
+                    s = Store.app(c)
+                }
+            }
+        }
         Group(t(R.string.about_droidmony), t(R.string.runs_harmonyos_own_programs_as)) {
             tap(R.drawable.ic_license, l.t(R.string.licenses), "AGPL-3.0") { open("licenses") }
             tap(R.drawable.ic_restart_alt, l.t(R.string.go_through_the_setup_again)) { open("setup") } }
