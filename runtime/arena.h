@@ -28,7 +28,7 @@ template<class T> struct Slab{ T*free; u32 top; };
 enum{ MAXPROC=1024 }; constexpr u64 BUFSZ=4ul<<20;
 // qos: the importance a thread has asked for, plus 1, by its number; was: its nice value before
 #include "mnt.h"
-struct Arena{ u64 magic; Lock l; u32 ready; Node*mgr[3]; u32 mgruid[3];
+struct Arena{ u64 magic; Lock l; Lock perm_l; u32 pi_ok; u32 ready; Node*mgr[3]; u32 mgruid[3];
   Slab<Thread> sth; Slab<Node> snode; Slab<Ref> sref; Slab<Txn> stxn; Slab<Buf> sbuf; Slab<Death> sdeath; Slab<Perm> sperm;
   Node*nh[8192]; Ref*rh[16384]; Ref*rn[16384]; Perm*perm[1024]; Exec exec[4096]; u32 boot_pid,init_pid; Task task[8192]; u8 qos[65536]; i8 was[65536]; Net net; u32 gm_l; GMounts gm; Proc proc[MAXPROC]; };
 #define A ((Arena*)ARENA)

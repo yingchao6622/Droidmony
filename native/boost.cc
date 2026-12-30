@@ -77,6 +77,7 @@ static int k_sched_getattr(pid_t tid, k_sched_attr *a) {
 
 static constexpr int MAX_TRACKED = 512;
 static constexpr int MAX_FROZEN  = 256;
+static constexpr int MAX_APP_SAMPLES = 64;
 static constexpr int64_t TOUCH_HOLD_MS     = 350;
 static constexpr int64_t TOUCH_MAX_BURST   = 3000;
 static constexpr int64_t TOUCH_COOLDOWN_MS = 500;
@@ -84,6 +85,7 @@ static constexpr int64_t FREEZE_DELAY_MS   = 3000;
 static constexpr int64_t FG_RESCAN_MS      = 2000;
 static constexpr int64_t GPU_RETRY_MS      = 500;
 static constexpr int     GPU_RETRY_MAX     = 6;
+static constexpr long    KGSL_IDLE_TARGET  = 200;
 
 static uid_t g_uid = 0;
 static pid_t g_host_pid = 0;
@@ -169,7 +171,8 @@ static bool get_proc_uid(pid_t pid, uid_t *out_uid) {
     return false;
 }
 
-static bool read_stat_info(pid_t tgid, pid_t tid, char *out_state, uint64_t *out_start) {
+static bool read_stat_info(pid_t tgid, pid_t tid, char *out_state, uint64_t *out_start,
+                           uint64_t *out_cputicks = nullptr) {
     char path[96], buf[1024];
     if (tgid == tid) snprintf(path, sizeof(path), "/proc/%d/stat", tgid);
     else snprintf(path, sizeof(path), "/proc/%d/task/%d/stat", tgid, tid);
@@ -178,15 +181,22 @@ static bool read_stat_info(pid_t tgid, pid_t tid, char *out_state, uint64_t *out
     if (!rp || rp[1] != ' ') return false;
     char *p = rp + 2;
     if (out_state) *out_state = *p;
-    for (int field = 3; field < 22; field++) {
+    unsigned long long utime = 0, stime = 0, st = 0;
+    for (int field = 3; field <= 22; field++) {
+        if (field == 14) utime = strtoull(p, nullptr, 10);
+        else if (field == 15) stime = strtoull(p, nullptr, 10);
+        else if (field == 22) {
+            char *end = nullptr;
+            st = strtoull(p, &end, 10);
+            if (end == p) return false;
+            break;
+        }
         p = strchr(p, ' ');
         if (!p) return false;
         while (*p == ' ') p++;
     }
-    char *end = nullptr;
-    unsigned long long st = strtoull(p, &end, 10);
-    if (end == p) return false;
     if (out_start) *out_start = (uint64_t)st;
+    if (out_cputicks) *out_cputicks = (uint64_t)(utime + stime);
     return true;
 }
 
@@ -241,7 +251,7 @@ static void detect_cpu_topology() {
     if (n_little == 0) g_little_mask = g_all_mask;
 }
 
-// ---- KGSL devfreq/min_freq dynamic baseline boost ----
+// ---- KGSL devfreq/min_freq & idle_timer dynamic baseline boost ----
 struct GpuCtrl {
     bool available = false;
     char path[192] = {};
@@ -251,6 +261,14 @@ struct GpuCtrl {
     bool boosted = false;
     int  restore_retries = 0;
     int64_t next_retry_ms = 0;
+
+    bool idle_avail = false;
+    char idle_path[128] = {};
+    long prev_idle = 0;
+    long written_idle = 0;
+    bool idle_boosted = false;
+    int  idle_retries = 0;
+    int64_t idle_next_retry_ms = 0;
 };
 static GpuCtrl g_gpu;
 
@@ -284,6 +302,12 @@ static bool try_gpu_dir(const char *dir_path) {
 }
 
 static void detect_gpu() {
+    const char *idle_p = "/sys/class/kgsl/kgsl-3d0/idle_timer";
+    long idle_cur = 0;
+    if (read_long_file(idle_p, &idle_cur) && idle_cur > 0) {
+        snprintf(g_gpu.idle_path, sizeof(g_gpu.idle_path), "%s", idle_p);
+        g_gpu.idle_avail = true;
+    }
     if (try_gpu_dir("/sys/class/kgsl/kgsl-3d0/devfreq")) return;
     DIR *d = opendir("/sys/class/devfreq");
     if (!d) return;
@@ -295,6 +319,51 @@ static void detect_gpu() {
         if (try_gpu_dir(full)) break;
     }
     closedir(d);
+}
+
+static void gpu_set_idle_guard(bool on) {
+    if (!g_gpu.idle_avail) return;
+    if (on) {
+        if (g_gpu.idle_boosted) { g_gpu.idle_retries = 0; g_gpu.idle_next_retry_ms = 0; return; }
+        long cur = 0;
+        if (!read_long_file(g_gpu.idle_path, &cur) || cur <= 0 || cur >= KGSL_IDLE_TARGET) return;
+        char val[32];
+        snprintf(val, sizeof(val), "%ld", KGSL_IDLE_TARGET);
+        if (write_file_str(g_gpu.idle_path, val)) {
+            g_gpu.prev_idle = cur;
+            g_gpu.written_idle = KGSL_IDLE_TARGET;
+            g_gpu.idle_boosted = true;
+            g_gpu.idle_retries = 0;
+            g_gpu.idle_next_retry_ms = 0;
+        }
+    } else {
+        if (!g_gpu.idle_boosted) return;
+        long cur = 0;
+        if (!read_long_file(g_gpu.idle_path, &cur)) {
+            if (++g_gpu.idle_retries <= GPU_RETRY_MAX) g_gpu.idle_next_retry_ms = now_ms() + GPU_RETRY_MS;
+            else { g_gpu.idle_boosted = false; g_gpu.idle_retries = 0; g_gpu.idle_next_retry_ms = 0; }
+            return;
+        }
+        if (cur != g_gpu.written_idle) {
+            g_gpu.idle_boosted = false;
+            g_gpu.idle_retries = 0;
+            g_gpu.idle_next_retry_ms = 0;
+            return;
+        }
+        char val[32];
+        snprintf(val, sizeof(val), "%ld", g_gpu.prev_idle);
+        if (write_file_str(g_gpu.idle_path, val)) {
+            long verify = 0;
+            if (read_long_file(g_gpu.idle_path, &verify) && verify == g_gpu.prev_idle) {
+                g_gpu.idle_boosted = false;
+                g_gpu.idle_retries = 0;
+                g_gpu.idle_next_retry_ms = 0;
+                return;
+            }
+        }
+        if (++g_gpu.idle_retries <= GPU_RETRY_MAX) g_gpu.idle_next_retry_ms = now_ms() + GPU_RETRY_MS;
+        else { g_gpu.idle_boosted = false; g_gpu.idle_retries = 0; g_gpu.idle_next_retry_ms = 0; }
+    }
 }
 
 static void gpu_set_boost(bool on) {
@@ -343,7 +412,7 @@ static void gpu_set_boost(bool on) {
 }
 
 // ---- Thread tracking with full save/restore ----
-enum Tier { TIER_NORM = 0, TIER_CRIT = 1, TIER_UI = 2, TIER_BG = 3 };
+enum Tier { TIER_NORM = 0, TIER_CRIT = 1, TIER_UI = 2, TIER_BG = 3, TIER_INACTIVE_UI = 4 };
 
 struct TrackedThread {
     bool in_use;
@@ -352,12 +421,50 @@ struct TrackedThread {
     k_sched_attr orig_attr;
     cpu_set_t orig_mask;
     Tier tier;
-    bool high_prio;
+    bool high_prio;   // true = Prime-core EAS steering (CRIT render/input or active FG OHOS app)
     bool applied_burst;
     uint64_t seen_gen;
 };
 static TrackedThread g_tracked[MAX_TRACKED];
 static uint64_t g_scan_gen = 0;
+
+struct AppCpuSample {
+    bool in_use;
+    pid_t pid;
+    uint64_t starttime;
+    uint64_t prev_ticks;
+    int idle_scans;
+    uint64_t seen_gen;
+};
+static AppCpuSample g_app_samples[MAX_APP_SAMPLES];
+
+static uint64_t update_app_sample(pid_t pid, uint64_t st, uint64_t cur_ticks) {
+    int free_idx = -1;
+    for (int i = 0; i < MAX_APP_SAMPLES; i++) {
+        if (g_app_samples[i].in_use) {
+            if (g_app_samples[i].pid == pid && g_app_samples[i].starttime == st) {
+                uint64_t delta = (cur_ticks >= g_app_samples[i].prev_ticks)
+                                     ? (cur_ticks - g_app_samples[i].prev_ticks) : 0;
+                g_app_samples[i].prev_ticks = cur_ticks;
+                g_app_samples[i].idle_scans = (delta > 0) ? 0 : (g_app_samples[i].idle_scans + 1);
+                g_app_samples[i].seen_gen = g_scan_gen;
+                return delta;
+            }
+        } else if (free_idx < 0) free_idx = i;
+    }
+    if (free_idx >= 0) {
+        g_app_samples[free_idx] = { true, pid, st, cur_ticks, 0, g_scan_gen };
+    }
+    return 0;
+}
+
+static int get_app_idle_scans(pid_t pid, uint64_t st) {
+    for (int i = 0; i < MAX_APP_SAMPLES; i++) {
+        if (g_app_samples[i].in_use && g_app_samples[i].pid == pid && g_app_samples[i].starttime == st)
+            return g_app_samples[i].idle_scans;
+    }
+    return 0;
+}
 
 static bool verify_tid(pid_t tgid, pid_t tid, uint64_t st) {
     uid_t u = 0; uint64_t cur = 0;
@@ -419,17 +526,34 @@ static void apply_tracked(TrackedThread *t, bool burst) {
             attr.sched_flags = SCHED_FLAG_KEEP_POLICY | SCHED_FLAG_KEEP_PARAMS;
         } else {
             attr.sched_policy = SCHED_OTHER;
-            attr.sched_nice = (t->tier == TIER_CRIT) ? (t->high_prio ? -12 : -8) : -6;
+            attr.sched_nice = (t->tier == TIER_CRIT) ? (t->high_prio ? -12 : -8)
+                                                     : (t->high_prio ? -10 : -6);
             attr.sched_flags = SCHED_FLAG_RESET_ON_FORK;
         }
         if (g_has_uclamp) {
             attr.sched_flags |= SCHED_FLAG_UTIL_CLAMP_MIN | SCHED_FLAG_UTIL_CLAMP_MAX;
-            if (t->tier == TIER_CRIT && t->high_prio) attr.sched_util_min = burst ? 665 : 320;
-            else if (t->tier == TIER_CRIT || t->high_prio) attr.sched_util_min = burst ? 448 : 204;
-            else attr.sched_util_min = burst ? 256 : 128;
+            if (t->high_prio) {
+                // EAS Prime-core steering for critical render/input & active foreground OHOS app
+                attr.sched_util_min = burst ? 768 : 384;
+            } else if (t->tier == TIER_CRIT) {
+                attr.sched_util_min = burst ? 512 : 256;
+            } else {
+                // Persistent system UI (foundation/sceneboard/host RenderThread)
+                attr.sched_util_min = burst ? 512 : 256;
+            }
             attr.sched_util_max = 1024;
         }
         mask = &g_big_mask;
+    } else if (t->tier == TIER_INACTIVE_UI) {
+        if (orig_rt) return;
+        attr.sched_policy = SCHED_OTHER;
+        attr.sched_nice = 0;
+        if (g_has_uclamp) {
+            attr.sched_flags |= SCHED_FLAG_UTIL_CLAMP_MIN | SCHED_FLAG_UTIL_CLAMP_MAX;
+            attr.sched_util_min = 0;
+            attr.sched_util_max = 512;
+        }
+        mask = &g_little_mask;
     } else if (t->tier == TIER_BG) {
         if (orig_rt) return;
         attr.sched_policy = SCHED_OTHER;
@@ -600,6 +724,13 @@ static Tier classify_ohos(const char *comm, const char *cmd, size_t cmdlen, char
     return TIER_NORM;
 }
 
+static bool is_persistent_sysui(const char *name) {
+    return strcmp(name, "foundation") == 0 || strcmp(name, "appspawn") == 0 ||
+           strcmp(name, "nwebspawn") == 0 || strcmp(name, "sceneboard") == 0 ||
+           strstr(name, "sceneboard") != nullptr || strstr(name, "systemui") != nullptr ||
+           strstr(name, "inputmethod") != nullptr;
+}
+
 static void scan_and_apply(bool burst) {
     g_scan_gen++;
 
@@ -620,7 +751,7 @@ static void scan_and_apply(bool burst) {
                     uint64_t st = 0;
                     if (!read_stat_info(g_host_pid, tid, nullptr, &st)) continue;
                     if (auto *t = find_or_create_tracked(g_host_pid, tid, st)) {
-                        t->tier = TIER_UI; t->high_prio = true; t->seen_gen = g_scan_gen;
+                        t->tier = TIER_UI; t->high_prio = false; t->seen_gen = g_scan_gen;
                         apply_tracked(t, burst);
                     }
                 }
@@ -629,11 +760,17 @@ static void scan_and_apply(bool burst) {
         }
     }
 
-    // Scan HarmonyOS (libmsh.so) processes under trusted g_uid
+    // Collect candidate HarmonyOS (libmsh.so) processes under trusted g_uid
+    struct ProcInfo { pid_t pid; uint64_t st; Tier tier; char name[64]; bool is_bundle; uint64_t delta; };
+    ProcInfo procs[192];
+    int n_procs = 0;
+    pid_t active_ui_pid = 0;
+    uint64_t best_delta = 0;
+
     DIR *proc = opendir("/proc");
     if (!proc) return;
     dirent *de;
-    while ((de = readdir(proc)) != nullptr) {
+    while ((de = readdir(proc)) != nullptr && n_procs < 192) {
         if (!isdigit((unsigned char)de->d_name[0])) continue;
         pid_t pid = (pid_t)atoi(de->d_name);
         uid_t u = 0;
@@ -660,8 +797,33 @@ static void scan_and_apply(bool burst) {
         Tier tier = classify_ohos(comm, cmd, (size_t)cmdlen, ohos_name, sizeof(ohos_name));
         if (tier == TIER_NORM) continue;
 
+        uint64_t st = 0, ticks = 0;
+        if (!read_stat_info(pid, pid, nullptr, &st, &ticks)) continue;
+        bool is_bundle = (tier == TIER_UI) && !is_persistent_sysui(ohos_name) && !is_persistent_sysui(comm);
+        uint64_t delta = is_bundle ? update_app_sample(pid, st, ticks) : 0;
+        if (is_bundle && delta > best_delta) {
+            best_delta = delta;
+            active_ui_pid = pid;
+        }
+
+        ProcInfo &pi = procs[n_procs++];
+        pi.pid = pid; pi.st = st; pi.tier = tier; pi.is_bundle = is_bundle; pi.delta = delta;
+        snprintf(pi.name, sizeof(pi.name), "%s", ohos_name);
+    }
+    closedir(proc);
+
+    // Apply per-thread policies with active foreground Prime steering & inactive app demotion
+    for (int p = 0; p < n_procs; p++) {
+        ProcInfo &pi = procs[p];
+        // Re-verify process identity (UID + starttime) before Pass 2 to prevent PID reuse races
+        if (!verify_tid(pi.pid, pi.pid, pi.st)) continue;
+        Tier eff_tier = pi.tier;
+        if (pi.is_bundle && pi.pid != active_ui_pid && get_app_idle_scans(pi.pid, pi.st) >= 2) {
+            eff_tier = TIER_INACTIVE_UI;
+        }
+
         char tdir[64];
-        snprintf(tdir, sizeof(tdir), "/proc/%d/task", pid);
+        snprintf(tdir, sizeof(tdir), "/proc/%d/task", pi.pid);
         DIR *td = opendir(tdir);
         if (!td) continue;
         dirent *te;
@@ -669,25 +831,31 @@ static void scan_and_apply(bool burst) {
             if (!isdigit((unsigned char)te->d_name[0])) continue;
             pid_t tid = (pid_t)atoi(te->d_name);
             char tcpath[96], tcomm[64] = "";
-            snprintf(tcpath, sizeof(tcpath), "/proc/%d/task/%d/comm", pid, tid);
+            snprintf(tcpath, sizeof(tcpath), "/proc/%d/task/%d/comm", pi.pid, tid);
             if (read_file_buf(tcpath, tcomm, sizeof(tcomm)) <= 0) continue;
             trim_nl(tcomm);
 
-            bool is_main = (tid == pid);
-            bool high = (tier == TIER_CRIT) ? is_crit_thread(ohos_name, tcomm, is_main)
-                                            : (is_main || is_ui_thread(tcomm));
-            if (tier == TIER_UI && !high) continue;
+            bool is_main = (tid == pi.pid);
+            bool ui_thr = is_main || is_ui_thread(tcomm);
+            if ((eff_tier == TIER_UI || eff_tier == TIER_INACTIVE_UI) && !ui_thr) continue;
 
-            uint64_t st = 0;
-            if (!read_stat_info(pid, tid, nullptr, &st)) continue;
-            if (auto *t = find_or_create_tracked(pid, tid, st)) {
-                t->tier = tier; t->high_prio = high; t->seen_gen = g_scan_gen;
+            bool high = false;
+            if (eff_tier == TIER_CRIT) high = is_crit_thread(pi.name, tcomm, is_main);
+            else if (eff_tier == TIER_UI && pi.pid == active_ui_pid) high = ui_thr;
+
+            uint64_t tst = 0;
+            if (!read_stat_info(pi.pid, tid, nullptr, &tst)) continue;
+            if (auto *t = find_or_create_tracked(pi.pid, tid, tst)) {
+                t->tier = eff_tier; t->high_prio = high; t->seen_gen = g_scan_gen;
                 apply_tracked(t, burst);
             }
         }
         closedir(td);
     }
-    closedir(proc);
+
+    for (int i = 0; i < MAX_APP_SAMPLES; i++)
+        if (g_app_samples[i].in_use && g_app_samples[i].seen_gen != g_scan_gen)
+            g_app_samples[i].in_use = false;
 
     for (int i = 0; i < MAX_TRACKED; i++)
         if (g_tracked[i].in_use && g_tracked[i].seen_gen != g_scan_gen)
@@ -745,6 +913,7 @@ int main(int argc, char **argv) {
             freeze_at = 0;
             unfreeze_all();
             fg = true;
+            gpu_set_idle_guard(true);
             scan_and_apply(burst);
             next_scan = now + FG_RESCAN_MS;
         } else if (strncmp(line, "bg", 2) == 0) {
@@ -752,6 +921,7 @@ int main(int argc, char **argv) {
             fg = false;
             burst = false;
             gpu_set_boost(false);
+            gpu_set_idle_guard(false);
             restore_all_tracked(false);
             if (!want_freeze) {
                 freeze_at = 0;
@@ -799,6 +969,9 @@ int main(int argc, char **argv) {
         if (g_gpu.boosted && (!fg || !burst) && g_gpu.next_retry_ms > 0 && now >= g_gpu.next_retry_ms) {
             gpu_set_boost(false);
         }
+        if (g_gpu.idle_boosted && !fg && g_gpu.idle_next_retry_ms > 0 && now >= g_gpu.idle_next_retry_ms) {
+            gpu_set_idle_guard(false);
+        }
         if (!fg && freeze_at > 0 && now >= freeze_at) {
             freeze_at = 0;
             freeze_ohos();
@@ -819,6 +992,7 @@ int main(int argc, char **argv) {
         if (fg) clamp_to(next_scan);
         if (burst) clamp_to(burst_until);
         if (g_gpu.boosted && g_gpu.next_retry_ms > 0) clamp_to(g_gpu.next_retry_ms);
+        if (g_gpu.idle_boosted && g_gpu.idle_next_retry_ms > 0) clamp_to(g_gpu.idle_next_retry_ms);
         if (!fg && freeze_at > 0) clamp_to(freeze_at);
 
         pollfd pfds[3];
@@ -862,6 +1036,7 @@ int main(int argc, char **argv) {
     // Best-effort final cleanup before exit (retry unfreeze briefly if needed)
     for (int i = 0; i < 3 && !unfreeze_all(); i++) usleep(50000);
     gpu_set_boost(false);
+    gpu_set_idle_guard(false);
     restore_all_tracked(true);
     if (pidfd >= 0) close(pidfd);
     if (sigfd >= 0) close(sigfd);

@@ -4,10 +4,47 @@
 #include "arena.h"
 i64 fwait(u32*w,u32 v,i64 ns){ u64 ts[2]={(u64)ns/1000000000,(u64)ns%1000000000}; return sc(N_futex,(u64)w,0,v,ns<0?0:(u64)ts); }
 void fwake(u32*w,int n){ sc(N_futex,(u64)w,1,n); }
-void lock(Lock&l){ static_assert(sizeof(u32)==4); u32 me=(u32)sc(N_gettid); for(int i=0;;i++){ u32 z=0; if(__atomic_compare_exchange_n(&l.w,&z,me,false,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED))return; if(i<100){ asm volatile("yield"); continue; }
-    u32 o=z&0x7fffffff; if(!(z&0x80000000)&&!__atomic_compare_exchange_n(&l.w,&z,z|0x80000000,false,__ATOMIC_RELAXED,__ATOMIC_RELAXED))continue;
-    me|=0x80000000; /* others may sleep beside this one, and the owner wakes only one: who has slept wakes the next, whether there is one or not */ if(fwait(&l.w,o|0x80000000,20000000)==-110&&l.w==(o|0x80000000)&&sc(N_kill+1,o,0)==-3){ u32 w=o|0x80000000; if(__atomic_compare_exchange_n(&l.w,&w,me,false,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED))return; } } }  // its owner was killed: take it over
-void unlock(Lock&l){ if(__atomic_exchange_n(&l.w,0,__ATOMIC_RELEASE)&0x80000000)fwake(&l.w,1); }
+static void lock_fb(Lock&l,u32 me){ for(int i=0;;i++){ u32 z=0; if(__atomic_compare_exchange_n(&l.w,&z,me,false,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED))return; if(i<100){ asm volatile("yield"); continue; }
+    u32 o=z&0x3fffffffu; if(!(z&0x80000000u)&&!__atomic_compare_exchange_n(&l.w,&z,o|0x80000000u,false,__ATOMIC_RELAXED,__ATOMIC_RELAXED))continue;
+    u32 mw=me|0x80000000u; /* others may sleep beside this one, and the owner wakes only one: who has slept wakes the next, whether there is one or not */ if(fwait(&l.w,o|0x80000000u,20000000)==-110&&l.w==(o|0x80000000u)&&sc(N_kill+1,o,0)==-3){ u32 w=o|0x80000000u; if(__atomic_compare_exchange_n(&l.w,&w,mw,false,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED))return; } } }  // its owner was killed: take it over
+// Mode is chosen once by msh -d in A->pi_ok and never changed at runtime, so PI and non-PI waiters can never mix.
+void lock(Lock&l){ static_assert(sizeof(u32)==4); u32 me=(u32)sc(N_gettid)&0x3fffffffu; u32 z=0;
+  if(__atomic_compare_exchange_n(&l.w,&z,me,false,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED))return;
+  if(!A->pi_ok){ lock_fb(l,me); return; }
+  for(;;){
+    i64 r=sc(N_futex,(u64)&l.w,6,0,0); // FUTEX_LOCK_PI
+    if(r==0)return;
+    if(r==-EINTR||r==-EAGAIN)continue;
+    // Handle dead owner (ESRCH): kernel may still leave FUTEX_OWNER_DIED (bit 30) on l.w
+    if(r==-3){
+      u32 cur=__atomic_load_n(&l.w,__ATOMIC_RELAXED);
+      u32 o=cur&0x3fffffffu;
+      if(o&&sc(N_kill+1,o,0)==-3){
+        u32 next=me|(cur&0x80000000u);
+        if(__atomic_compare_exchange_n(&l.w,&cur,next,false,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED))return;
+      }
+      continue;
+    }
+    asm volatile("yield");
+  } }
+void unlock(Lock&l){ u32 me=(u32)sc(N_gettid)&0x3fffffffu;
+  if(A->pi_ok){
+    u32 exp=me;
+    if(__atomic_compare_exchange_n(&l.w,&exp,0,false,__ATOMIC_RELEASE,__ATOMIC_RELAXED))return;
+    for(;;){
+      i64 r=sc(N_futex,(u64)&l.w,7,0,0); // FUTEX_UNLOCK_PI
+      if(r==0)return;
+      if(r==-EINTR)continue;
+      // Never blindly zero a PI futex word if waiters may be sleeping in the kernel
+      if(r==-EPERM||r==-EINVAL){
+        u32 cur=__atomic_load_n(&l.w,__ATOMIC_RELAXED);
+        if(!(cur&0x80000000u)&&__atomic_compare_exchange_n(&l.w,&cur,0,false,__ATOMIC_RELEASE,__ATOMIC_RELAXED))return;
+      }
+      asm volatile("yield");
+      return;
+    }
+  }
+  if(__atomic_exchange_n(&l.w,0,__ATOMIC_RELEASE)&0x80000000u)fwake(&l.w,1); }
 static inline u64 tls(){ u64 v; asm("mrs %0,tpidr_el0":"=r"(v)); return v; }
 
 struct Bwr{ u64 wsize,wdone,wbuf,rsize,rdone,rbuf; };
@@ -136,16 +173,16 @@ void binder_died(u32 pid){ lock(A->l); for(int i=0;i<MAXPROC;i++){ Proc*p=&A->pr
 
 // for finding out who waits for whom when everything stands still: "msh -b ROOT" from outside
 static int qlen(Q&q){ int n=0; for(Work*w=q.h.n;w!=&q.h&&n<100000;w=w->n)n++; return n; }
-void binder_show(){ say("lock held by %d\n",(u64)(A->l.w&0x7fffffff)); for(int i=0;i<MAXPROC;i++){ Proc*p=&A->proc[i]; if(!p->used)continue; u64 fr=0,big=0; for(Buf*b=p->bufs;b;b=b->n)if(b->freed){ fr+=b->size; if(b->size>big)big=b->size; }
+void binder_show(){ say("lock held by %d\n",(u64)(A->l.w&0x3fffffff)); for(int i=0;i<MAXPROC;i++){ Proc*p=&A->proc[i]; if(!p->used)continue; u64 fr=0,big=0; for(Buf*b=p->bufs;b;b=b->n)if(b->freed){ fr+=b->size; if(b->size>big)big=b->size; }
     say("%d ctx %d %s%s: idle %d, started %d of %d, asked %d, waiting calls %d, room %d (largest %d), for one-way %d\n",(u64)p->pid,(u64)p->ctx,p->label,p->dead?" DEAD":"",(u64)(i64)p->nwait,(u64)(i64)p->started,(u64)(i64)p->maxth,(u64)(i64)p->requested,(u64)qlen(p->todo),fr,big,p->freeasync);
     for(auto h:p->th)for(Thread*t=h;t;t=t->nx)for(Txn*x=t->stack;x;x=x->tot==t?x->tparent:x->fparent){ if(x->from==t)say("  thread %x waits for %d (%s), call %d, %s\n",t->tp,(u64)x->to->pid,x->to->label,(u64)x->code,x->tot?"taken":"NOT TAKEN"); else if(x->tot==t)say("  thread %x serves %d, call %d\n",t->tp,(u64)(x->from?x->from->p->pid:0),(u64)x->code); else break; } } }
 
 // ---- tokens ---- who asks, in HarmonyOS' own terms (the interface of /dev/access_token_id, see kernel/ohos/access_tokenid.c)
 struct Pq{ u32 token,op; u8 yes; }; static Perm**pslot(u32 t){ return &A->perm[(t*2654435761u)>>22]; }
 static i64 token_ioctl(u32 c,u64 a){ Local*l=loc(); Thread*th=0; if(l->p[0]){ lock(A->l); th=me(l->p[0]); unlock(A->l); } if(th)own(th); u32 tid=(u32)sc(N_gettid); bool first=tid==l->pid; switch(c&255){ case 1: *(u64*)a=th&&th->otoken?th->otoken:ids.token; return 0; case 3: *(u64*)a=th?th->oftoken:0; return 0; case 2: if(first||!th){ ids.token=*(u64*)a; if(th)th->otoken=0; } else { th->otoken=*(u64*)a; th->otid=tid; } return 0; case 4: if(th){ th->oftoken=*(u64*)a; th->otid=tid; } return 0;
-  case 5:{ u32*d=(u32*)a; lock(A->l); Perm*p=*pslot(d[0]); while(p&&p->token!=d[0])p=p->nx; if(!p){ p=anew<Perm>(); p->token=d[0]; p->nx=*pslot(d[0]); *pslot(d[0])=p; } unlock(A->l); memcpy(p->bits,d+1,256); return 0; }
-  case 6:{ u32 t=*(u32*)a; lock(A->l); Perm**q=pslot(t); while(*q&&(*q)->token!=t)q=&(*q)->nx; if(*q){ Perm*p=*q; *q=p->nx; adel(p); } unlock(A->l); return 0; }
-  case 7: case 8:{ Pq*q=(Pq*)a; if(q->op>=2048)return -EINVAL; lock(A->l); Perm*p=*pslot(q->token); while(p&&p->token!=q->token)p=p->nx; i64 r=p?0:(c&255)==8?-ENODATA:0; if(p){ if((c&255)==7)r=p->bits[q->op/32]>>(q->op%32)&1; else if(q->yes)p->bits[q->op/32]|=1u<<(q->op%32); else p->bits[q->op/32]&=~(1u<<(q->op%32)); } unlock(A->l); return r; } } return -ENOTTY; }
+  case 5:{ u32*d=(u32*)a; lock(A->perm_l); Perm*p=*pslot(d[0]); while(p&&p->token!=d[0])p=p->nx; if(!p){ p=anew<Perm>(); p->token=d[0]; p->nx=*pslot(d[0]); *pslot(d[0])=p; } memcpy(p->bits,d+1,256); unlock(A->perm_l); return 0; }
+  case 6:{ u32 t=*(u32*)a; lock(A->perm_l); Perm**q=pslot(t); while(*q&&(*q)->token!=t)q=&(*q)->nx; if(*q){ Perm*p=*q; *q=p->nx; adel(p); } unlock(A->perm_l); return 0; }
+  case 7: case 8:{ Pq*q=(Pq*)a; if(q->op>=2048)return -EINVAL; lock(A->perm_l); Perm*p=*pslot(q->token); while(p&&p->token!=q->token)p=p->nx; i64 r=p?0:(c&255)==8?-ENODATA:0; if(p){ if((c&255)==7)r=p->bits[q->op/32]>>(q->op%32)&1; else if(q->yes)p->bits[q->op/32]|=1u<<(q->op%32); else p->bits[q->op/32]&=~(1u<<(q->op%32)); } unlock(A->perm_l); return r; } } return -ENOTTY; }
 bool binder_ioctl(u64 fd,u32 cmd,u64 arg,i64&r){ u32 ty=cmd>>8&255; if((ty=='A'||ty=='b')&&!arena_have())return false; if(ty=='A'){ u32 n=cmd&255; if(n<1||n>8)return false; r=token_ioctl(cmd,arg); return true; } if(ty!='b')return false;
   if(cmd==0x40086200||cmd==0x40046201||cmd==0x40086201||cmd==0xc0086202||cmd==0x40086203)return false;   // the same letter is used by the kernel's dma-bufs: sync, name, fences out and in
   Local*l=loc(); int c=ctx_of(fd); if(c<0)return false; Proc*p=l->p[c]; lock(A->l); Thread*th=me(p); unlock(A->l); r=0;
