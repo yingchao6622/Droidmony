@@ -745,6 +745,9 @@ public class Main extends Activity implements SurfaceHolder.Callback, View.OnTou
           res = volSync.onHarmony(sess, k, seq, val, mute, hRange);
         }
         Main m = now;
+        if (k == droidmony.VolumeSync.Kind.READY || k == droidmony.VolumeSync.Kind.CHANGED || k == droidmony.VolumeSync.Kind.ERROR) {
+          android.util.Log.i("msh", "vol " + k + " s=" + sess + " q=" + seq + " " + val + "/" + max + " m=" + mute + " -> A=" + res.getToAndroid() + " H=" + res.getToHarmony());
+        }
         if (m != null && res.getToAndroid() != null) volPostAndroid(m, res.getToAndroid());
         if (res.getToHarmony() != null) volWriteHarmony(res.getToHarmony());
       }
