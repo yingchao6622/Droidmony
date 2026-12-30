@@ -153,7 +153,8 @@ object RootBoost {
                 val cur = synchronized(lock) { proc }
                 if (cur != null && cur.isAlive) {
                     val freeze = app.on(Settings.ROOT_FREEZE)
-                    send("bg ${if (freeze) 1 else 0}\n")
+                    val reclaim = app.on(Settings.ROOT_RECLAIM)
+                    send("bg ${if (freeze) 1 else 0} ${if (reclaim) 1 else 0}\n")
                 }
             }
         }
@@ -233,15 +234,18 @@ object RootBoost {
 
     @Volatile private var lastBoostOn: Boolean? = null
     @Volatile private var lastFreezeOn: Boolean? = null
+    @Volatile private var lastReclaimOn: Boolean? = null
 
     /** Called from Main.java's loop (~700ms) so toggles changed in :home SettingsPage take effect immediately. */
     @JvmStatic fun pollConfig(ctx: Context, seen: Boolean, inPip: Boolean, miniActive: Boolean) {
         val app = Store.app(ctx)
         val b = app.on(Settings.ROOT_BOOST)
         val f = app.on(Settings.ROOT_FREEZE)
-        if (lastBoostOn == b && lastFreezeOn == f) return
+        val r = app.on(Settings.ROOT_RECLAIM)
+        if (lastBoostOn == b && lastFreezeOn == f && lastReclaimOn == r) return
         lastBoostOn = b
         lastFreezeOn = f
+        lastReclaimOn = r
         if (b) resetFailure()
         syncState(ctx, seen, inPip, miniActive, false)
     }

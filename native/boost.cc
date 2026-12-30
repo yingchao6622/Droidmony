@@ -23,6 +23,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
+#include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -37,6 +38,12 @@
 #endif
 #ifndef SYS_pidfd_send_signal
 #define SYS_pidfd_send_signal 424
+#endif
+#ifndef SYS_process_madvise
+#define SYS_process_madvise 440
+#endif
+#ifndef MADV_PAGEOUT
+#define MADV_PAGEOUT 21
 #endif
 #ifndef SCHED_FLAG_RESET_ON_FORK
 #define SCHED_FLAG_RESET_ON_FORK 0x01
@@ -81,15 +88,28 @@ static constexpr int MAX_APP_SAMPLES = 64;
 static constexpr int64_t TOUCH_HOLD_MS     = 350;
 static constexpr int64_t TOUCH_MAX_BURST   = 3000;
 static constexpr int64_t TOUCH_COOLDOWN_MS = 500;
-static constexpr int64_t FREEZE_DELAY_MS   = 3000;
-static constexpr int64_t FG_RESCAN_MS      = 2000;
-static constexpr int64_t GPU_RETRY_MS      = 500;
-static constexpr int     GPU_RETRY_MAX     = 6;
-static constexpr long    KGSL_IDLE_TARGET  = 200;
+static constexpr int64_t FREEZE_DELAY_MS    = 3000;
+static constexpr int64_t RECLAIM_DELAY_MS   = 45000;
+static constexpr int64_t RECLAIM_STEP_MS    = 50;
+static constexpr int     RECLAIM_BATCH_MAX  = 16;
+static constexpr int64_t FG_RESCAN_MS       = 2000;
+static constexpr int64_t GPU_RETRY_MS       = 500;
+static constexpr int     GPU_RETRY_MAX      = 6;
+static constexpr long    KGSL_IDLE_TARGET   = 200;
+static constexpr uint64_t RECLAIM_LOW_MEM_KB = 4UL * 1024 * 1024;
 
 static uid_t g_uid = 0;
 static pid_t g_host_pid = 0;
 static bool  g_has_uclamp = false;
+static bool  g_madvise_ok = true;
+static pid_t g_last_active_ui_pid = 0;
+static uint64_t g_last_active_ui_st = 0;
+
+// Incremental reclaim state so main loop stays responsive to `fg` / `unfreeze` / `quit`
+static pid_t g_reclaim_pids[MAX_FROZEN];
+static int   g_reclaim_total = 0;
+static int   g_reclaim_idx   = 0;
+static bool  g_reclaim_running = false;
 
 static int g_ncpus = 0;
 static cpu_set_t g_all_mask, g_big_mask, g_little_mask;
@@ -671,6 +691,157 @@ static void freeze_ohos() {
     closedir(proc);
 }
 
+// Forward declarations (defined below in process classification section)
+static Tier classify_ohos(const char *comm, const char *cmd, size_t cmdlen, char *out_name, size_t cap);
+static bool is_persistent_sysui(const char *name);
+
+// ---- Watermark-triggered incremental cold-page reclaim (no oom_score_adj mutation) ----
+// Batches process_madvise(MADV_PAGEOUT) so stdin commands (`fg`, `unfreeze`, `quit`) are never starved.
+static bool read_meminfo(uint64_t *avail_kb, uint64_t *total_kb) {
+    char buf[2048];
+    if (read_file_buf("/proc/meminfo", buf, sizeof(buf)) <= 0) return false;
+    bool got_a = false, got_t = false;
+    char *p = buf;
+    while (*p && (!got_a || !got_t)) {
+        if (strncmp(p, "MemTotal:", 9) == 0) {
+            *total_kb = strtoull(p + 9, nullptr, 10);
+            got_t = true;
+        } else if (strncmp(p, "MemAvailable:", 13) == 0) {
+            *avail_kb = strtoull(p + 13, nullptr, 10);
+            got_a = true;
+        }
+        p = strchr(p, '\n');
+        if (!p) break;
+        p++;
+    }
+    return got_a && got_t && *total_kb > 0;
+}
+
+static bool is_cold_anon_vma(const char *perms, const char *path) {
+    if (strncmp(perms, "rw-p", 4) != 0) return false;
+    if (!path || path[0] == '\0') return true;
+    if (strncmp(path, "[anon:", 6) == 0 || strcmp(path, "[heap]") == 0) return true;
+    return false;
+}
+
+static void reclaim_one_proc(int pfd, pid_t pid) {
+    char mpath[64];
+    snprintf(mpath, sizeof(mpath), "/proc/%d/maps", pid);
+    FILE *fp = fopen(mpath, "re");
+    if (!fp) return;
+    iovec iovs[32];
+    size_t niov = 0;
+    size_t budget_bytes = 32UL << 20; // Cap per-process reclaim to 32 MB per pass for bounded latency
+    size_t queued_bytes = 0;
+    char line[512];
+    while (fgets(line, sizeof(line), fp) != nullptr && budget_bytes > 0) {
+        unsigned long start = 0, end = 0;
+        char perms[8] = "";
+        int pos = 0;
+        if (sscanf(line, "%lx-%lx %7s %*x %*s %*u %n", &start, &end, perms, &pos) < 3) continue;
+        if (end <= start) continue;
+        size_t len = (size_t)(end - start);
+        if (len < (64UL << 10) || len > (32UL << 20)) continue;
+        const char *p = (pos > 0 && (size_t)pos < strlen(line)) ? line + pos : "";
+        while (*p == ' ' || *p == '\t') p++;
+        char pbuf[256];
+        snprintf(pbuf, sizeof(pbuf), "%s", p);
+        trim_nl(pbuf);
+        if (!is_cold_anon_vma(perms, pbuf)) continue;
+        if (len > budget_bytes) len = budget_bytes & ~4095UL;
+        if (len == 0) break;
+        iovs[niov].iov_base = (void *)start;
+        iovs[niov].iov_len = len;
+        niov++;
+        budget_bytes -= len;
+        queued_bytes += len;
+        if (niov == 32) {
+            long r = syscall(SYS_process_madvise, pfd, iovs, niov, MADV_PAGEOUT, 0U);
+            if (r < 0 && errno == ENOSYS) { g_madvise_ok = false; fclose(fp); return; }
+            niov = 0;
+        }
+    }
+    fclose(fp);
+    if (niov > 0 && queued_bytes > 0 && g_madvise_ok) {
+        long r = syscall(SYS_process_madvise, pfd, iovs, niov, MADV_PAGEOUT, 0U);
+        if (r < 0 && errno == ENOSYS) g_madvise_ok = false;
+    }
+}
+
+static void cancel_reclaim() {
+    g_reclaim_running = false;
+    g_reclaim_total = 0;
+    g_reclaim_idx = 0;
+}
+
+static void start_cold_reclaim() {
+    cancel_reclaim();
+    if (!g_madvise_ok) return;
+    uint64_t avail_kb = 0, total_kb = 0;
+    if (!read_meminfo(&avail_kb, &total_kb)) return;
+    uint64_t thresh = total_kb * 35 / 100;
+    if (thresh > RECLAIM_LOW_MEM_KB) thresh = RECLAIM_LOW_MEM_KB;
+    if (avail_kb >= thresh) return; // RAM is plentiful: skip compression for instant resume
+
+    DIR *proc = opendir("/proc");
+    if (!proc) return;
+    dirent *de;
+    while ((de = readdir(proc)) != nullptr && g_reclaim_total < MAX_FROZEN) {
+        if (!isdigit((unsigned char)de->d_name[0])) continue;
+        pid_t pid = (pid_t)atoi(de->d_name);
+        if (pid == g_host_pid) continue;
+        g_reclaim_pids[g_reclaim_total++] = pid;
+    }
+    closedir(proc);
+    if (g_reclaim_total > 0) g_reclaim_running = true;
+}
+
+static void step_cold_reclaim() {
+    if (!g_reclaim_running || !g_madvise_ok) { cancel_reclaim(); return; }
+    int processed = 0;
+    while (g_reclaim_idx < g_reclaim_total && processed < RECLAIM_BATCH_MAX && g_madvise_ok) {
+        pid_t pid = g_reclaim_pids[g_reclaim_idx++];
+        processed++;
+
+        int pfd = (int)syscall(SYS_pidfd_open, pid, 0U);
+        if (pfd < 0) continue;
+
+        uid_t u = 0;
+        char epath[64], exe[256];
+        char cpath[64], comm[64] = "", cmd[512] = "";
+        uint64_t st = 0;
+        bool ok = get_proc_uid(pid, &u) && u == g_uid;
+        if (ok) {
+            snprintf(epath, sizeof(epath), "/proc/%d/exe", pid);
+            ssize_t en = readlink(epath, exe, sizeof(exe) - 1);
+            ok = (en > 0);
+            if (ok) { exe[en] = '\0'; ok = (strstr(exe, "libmsh.so") != nullptr); }
+        }
+        if (ok) {
+            snprintf(cpath, sizeof(cpath), "/proc/%d/cmdline", pid);
+            ssize_t cmdlen = read_file_buf(cpath, cmd, sizeof(cmd));
+            ok = (cmdlen > 0 && !is_msh_daemon(cmd, cmdlen));
+            if (ok) {
+                snprintf(cpath, sizeof(cpath), "/proc/%d/comm", pid);
+                read_file_buf(cpath, comm, sizeof(comm));
+                trim_nl(comm);
+                char ohos_name[64] = "";
+                Tier tier = classify_ohos(comm, cmd, (size_t)cmdlen, ohos_name, sizeof(ohos_name));
+                // Keep hot processes uncompressed so resume is instantaneous
+                if (tier == TIER_CRIT || is_persistent_sysui(ohos_name) || is_persistent_sysui(comm))
+                    ok = false;
+            }
+        }
+        if (ok) {
+            ok = read_stat_info(pid, pid, nullptr, &st);
+            if (ok && pid == g_last_active_ui_pid && st == g_last_active_ui_st) ok = false;
+        }
+        if (ok) reclaim_one_proc(pfd, pid);
+        close(pfd);
+    }
+    if (g_reclaim_idx >= g_reclaim_total || !g_madvise_ok) cancel_reclaim();
+}
+
 // ---- Process classification & scan ----
 static const char *path_base(const char *p) {
     const char *s = strrchr(p, '/'); return s ? s + 1 : p;
@@ -804,6 +975,8 @@ static void scan_and_apply(bool burst) {
         if (is_bundle && delta > best_delta) {
             best_delta = delta;
             active_ui_pid = pid;
+            g_last_active_ui_pid = pid;
+            g_last_active_ui_st = st;
         }
 
         ProcInfo &pi = procs[n_procs++];
@@ -901,6 +1074,7 @@ int main(int argc, char **argv) {
     bool burst = false;
     int64_t burst_start = 0, burst_until = 0, cooldown_until = 0;
     int64_t freeze_at = 0;
+    int64_t reclaim_at = 0;
     int64_t next_scan = 0;
     bool quit = false;
 
@@ -911,13 +1085,18 @@ int main(int argc, char **argv) {
         int64_t now = now_ms();
         if (strcmp(line, "fg") == 0) {
             freeze_at = 0;
+            reclaim_at = 0;
+            cancel_reclaim();
             unfreeze_all();
             fg = true;
             gpu_set_idle_guard(true);
             scan_and_apply(burst);
             next_scan = now + FG_RESCAN_MS;
         } else if (strncmp(line, "bg", 2) == 0) {
-            bool want_freeze = (strcmp(line, "bg 1") == 0);
+            int f_flag = 0, r_flag = 0;
+            sscanf(line + 2, "%d %d", &f_flag, &r_flag);
+            bool want_freeze = (f_flag != 0);
+            bool want_reclaim = (r_flag != 0);
             fg = false;
             burst = false;
             gpu_set_boost(false);
@@ -928,6 +1107,12 @@ int main(int argc, char **argv) {
                 unfreeze_all();
             } else {
                 freeze_at = now + FREEZE_DELAY_MS;
+            }
+            if (!want_reclaim) {
+                reclaim_at = 0;
+                cancel_reclaim();
+            } else {
+                reclaim_at = now + RECLAIM_DELAY_MS;
             }
         } else if (strcmp(line, "touch 1") == 0) {
             if (!fg) return;
@@ -949,9 +1134,11 @@ int main(int argc, char **argv) {
             }
         } else if (strcmp(line, "unfreeze") == 0) {
             freeze_at = 0;
+            cancel_reclaim();
             bool ok = unfreeze_all();
             write_stdout(ok ? "OK\n" : "RETRY\n");
         } else if (strcmp(line, "quit") == 0) {
+            cancel_reclaim();
             quit = true;
         }
     };
@@ -976,6 +1163,13 @@ int main(int argc, char **argv) {
             freeze_at = 0;
             freeze_ohos();
         }
+        if (!fg && reclaim_at > 0 && now >= reclaim_at) {
+            reclaim_at = 0;
+            start_cold_reclaim();
+        }
+        if (!fg && g_reclaim_running) {
+            step_cold_reclaim();
+        }
         if (fg && now >= next_scan) {
             scan_and_apply(burst);
             next_scan = now_ms() + FG_RESCAN_MS;
@@ -994,6 +1188,8 @@ int main(int argc, char **argv) {
         if (g_gpu.boosted && g_gpu.next_retry_ms > 0) clamp_to(g_gpu.next_retry_ms);
         if (g_gpu.idle_boosted && g_gpu.idle_next_retry_ms > 0) clamp_to(g_gpu.idle_next_retry_ms);
         if (!fg && freeze_at > 0) clamp_to(freeze_at);
+        if (!fg && reclaim_at > 0) clamp_to(reclaim_at);
+        if (!fg && g_reclaim_running) clamp_to(now_ms() + RECLAIM_STEP_MS);
 
         pollfd pfds[3];
         int nfds = 0;

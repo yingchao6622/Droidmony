@@ -641,6 +641,8 @@
     <string name="root_freeze">Freeze in background (experimental)</string>
     <string name="root_freeze_note">Sends SIGSTOP to HarmonyOS processes 3 seconds after backgrounding, excluding msh -d and PiP.</string>
     <string name="root_unavailable">Root access is not available.</string>
+    <string name="root_reclaim">Background cold-page reclaim</string>
+    <string name="root_reclaim_note">After 45s in background with low free RAM, incrementally compresses cold background processes while keeping hot UI processes warm.</string>
     <string name="all_in_androids_settings">All in Android\'s settings</string>
     <string name="about_droidmony">About Droidmony</string>
     <string name="runs_harmonyos_own_programs_as">Runs HarmonyOS\' own programs as ordinary processes of an Android app: no virtual machine, no root. The firmware is HUAWEI\'s and not part of the app. Not made or endorsed by HUAWEI.</string>

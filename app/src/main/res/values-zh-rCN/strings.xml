@@ -592,6 +592,8 @@
     <string name="root_freeze">后台冻结（实验性）</string>
     <string name="root_freeze_note">切后台 3 秒后暂停鸿蒙进程（跳过 msh -d 与画中画），切回时自动恢复。</string>
     <string name="root_unavailable">未获取到 Root 权限。</string>
+    <string name="root_reclaim">后台按水位压缩冷页</string>
+    <string name="root_reclaim_note">切后台 45 秒且可用内存偏低时，分批压缩冷后台匿名页（保留渲染与前台应用，随时可中断秒醒）。</string>
     <string name="all_in_androids_settings">在Android设置中查看</string>
     <string name="about_droidmony">关于Droidmony</string>
     <string name="runs_harmonyos_own_programs_as">Droidmony将HarmonyOS原本的程序作为Android应用的普通进程运行，不使用虚拟机，也不需要在Android上获取root权限。固件属于HUAWEI，不包含在应用中。本应用并非由HUAWEI开发或认可。</string>

@@ -60,6 +60,7 @@ import kotlinx.coroutines.*
                     rootErr = false
                     Store.app(c, Settings.ROOT_BOOST, "0")
                     Store.app(c, Settings.ROOT_FREEZE, "0")
+                    Store.app(c, Settings.ROOT_RECLAIM, "0")
                     s = Store.app(c)
                     RootBoost.stop()
                 } else if (!rootBusy) {
@@ -81,6 +82,10 @@ import kotlinx.coroutines.*
             if (s.on(Settings.ROOT_BOOST)) {
                 switch(R.drawable.ic_battery_full, l.t(R.string.root_freeze), l.t(R.string.root_freeze_note), s.on(Settings.ROOT_FREEZE)) { on ->
                     Store.app(c, Settings.ROOT_FREEZE, if (on) "1" else "0")
+                    s = Store.app(c)
+                }
+                switch(R.drawable.ic_storage, l.t(R.string.root_reclaim), l.t(R.string.root_reclaim_note), s.on(Settings.ROOT_RECLAIM)) { on ->
+                    Store.app(c, Settings.ROOT_RECLAIM, if (on) "1" else "0")
                     s = Store.app(c)
                 }
             }

@@ -558,6 +558,8 @@
     <string name="root_freeze">تجميد في الخلفية (تجريبي)</string>
     <string name="root_freeze_note">يوقف عمليات HarmonyOS مؤقتًا بعد 3 ثوانٍ في الخلفية باستثناء msh -d وPiP.</string>
     <string name="root_unavailable">صلاحيات Root غير متاحة.</string>
+    <string name="root_reclaim">ضغط الصفحات الباردة في الخلفية</string>
+    <string name="root_reclaim_note">بعد 45 ثانية في الخلفية عند انخفاض الذاكرة المتاحة، يضغط العمليات الباردة على دفعات مع إبقاء الواجهة سريعة.</string>
     <string name="all_in_androids_settings">الكل في إعدادات Android</string>
     <string name="about_droidmony">حول Droidmony</string>
     <string name="runs_harmonyos_own_programs_as">يشغّل برامج HarmonyOS الأصلية كعمليات عادية لتطبيق Android؛ دون آلة افتراضية ودون root. الـ firmware خاص بـ HUAWEI وليس جزءًا من التطبيق، والتطبيق غير مطوّر أو معتمد من HUAWEI.</string>

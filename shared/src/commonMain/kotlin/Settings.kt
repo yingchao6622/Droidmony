@@ -50,13 +50,13 @@ class Settings(text: String = "") {
         const val CHECK = "update.check"; const val LATER = "update.later"; const val TOLD = "update.told"
         /** Keep downloaded firmware zips on the phone for byte-level resume and reuse. */
         const val KEEP_ZIP = "zip.keep"
-        /** Opt-in root performance scheduling (uclamp + nice + cpuset + KGSL touch boost) and experimental background freeze. */
-        const val ROOT_BOOST = "root.boost"; const val ROOT_FREEZE = "root.freeze"
+        /** Opt-in root performance scheduling (uclamp + nice + cpuset + KGSL touch boost), experimental background freeze, and watermark-triggered cold-page reclaim. */
+        const val ROOT_BOOST = "root.boost"; const val ROOT_FREEZE = "root.freeze"; const val ROOT_RECLAIM = "root.reclaim"
 
         val DEFAULTS = mapOf(
             KIND to "phone", AWAKE to "1", CAMERA to "1", MIC to "1", LOOK to "natural", STRENGTH to "100", SIZE to "auto", FULL to "1", VOLUME to "1",
             OVERLAY to "0", PIP to "0", GLASS to "0", CUTOUT to "auto", HDR to "0", JOURNAL to "0", KEEP_SIG to "0", NET to "auto", AUTOSTART to "0", MENU to "swipe", CHECK to "1", KEEP_ZIP to "0",
-            ROOT_BOOST to "0", ROOT_FREEZE to "0",
+            ROOT_BOOST to "0", ROOT_FREEZE to "0", ROOT_RECLAIM to "0",
         )
     }
 }
