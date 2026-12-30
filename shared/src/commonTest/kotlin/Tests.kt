@@ -367,4 +367,237 @@ class Tests {
             Panel.applyCutout(xmlSelfClosing, null)
         )
     }
+
+    @Test fun volumeSync() {
+        val h15 = VolumeSync.Range(0, 15)
+        val a150 = VolumeSync.Range(0, 150)
+        val a25 = VolumeSync.Range(0, 25)
+
+        // android150ToHarmony15: 73/150 -> 7/15 -> ACK keeps 73
+        run {
+            val s = VolumeSync()
+            s.reset(1)
+            assertNull(s.onAndroid(73, false, a150))
+            val r = s.onHarmony(1, VolumeSync.Kind.READY, 0, 7, false, h15)
+            // HarmonyOS default is already 7/15, so no write is needed and Android is untouched
+            assertNull(r.toAndroid)
+            assertNull(r.toHarmony)
+
+            val w = s.onAndroid(73, false, a150) // duplicate ignored
+            assertNull(w)
+
+            val r2 = VolumeSync()
+            r2.reset(1)
+            assertNull(r2.onAndroid(73, false, a150))
+            val ready = r2.onHarmony(1, VolumeSync.Kind.READY, 0, 12, false, h15)
+            assertEquals(VolumeSync.ToHarmony(1, 1, 7, false), ready.toHarmony)
+            assertNull(ready.toAndroid)
+            val ack = r2.onHarmony(1, VolumeSync.Kind.ACK, 1, 7, false)
+            assertNull(ack.toAndroid)
+            assertNull(ack.toHarmony)
+        }
+
+        // android25ToHarmony15: 13/25 -> 8/15 -> ACK keeps 13
+        run {
+            val s = VolumeSync()
+            s.reset(2)
+            assertNull(s.onAndroid(13, false, a25))
+            val ready = s.onHarmony(2, VolumeSync.Kind.READY, 0, 0, true, h15)
+            assertEquals(VolumeSync.ToHarmony(2, 1, 8, false), ready.toHarmony)
+            assertNull(s.onHarmony(2, VolumeSync.Kind.ACK, 1, 8, false).toAndroid)
+        }
+
+        // sameBucket: 71 -> 74 out of 150 both map to 7/15 -> no duplicate write to HarmonyOS
+        run {
+            val s = VolumeSync()
+            s.reset(1)
+            assertNull(s.onAndroid(71, false, a150))
+            assertEquals(VolumeSync.ToHarmony(1, 1, 7, false), s.onHarmony(1, VolumeSync.Kind.READY, 0, 5, false, h15).toHarmony)
+            assertNull(s.onHarmony(1, VolumeSync.Kind.ACK, 1, 7, false).toAndroid)
+            assertNull(s.onAndroid(74, false, a150))
+            assertEquals(VolumeSync.ToHarmony(1, 2, 8, false), s.onAndroid(75, false, a150))
+        }
+
+        // positiveNeverMutes: 1/150 -> 1/15
+        assertEquals(1, VolumeSync.mapIndex(1, a150, h15))
+        assertEquals(1, VolumeSync.mapIndex(1, VolumeSync.Range(0, 100), h15))
+        assertEquals(0, VolumeSync.mapIndex(0, a150, h15))
+        assertEquals(15, VolumeSync.mapIndex(150, a150, h15))
+
+        // zeroIsSilent and muteRestore: muting and unmuting restores exact 73/150
+        run {
+            val s = VolumeSync()
+            s.reset(1)
+            assertNull(s.onAndroid(73, false, a150))
+            assertNull(s.onHarmony(1, VolumeSync.Kind.READY, 0, 7, false, h15).toAndroid)
+            val m = s.onHarmony(1, VolumeSync.Kind.CHANGED, 0, 0, true)
+            assertEquals(VolumeSync.ToAndroid(0, true), m.toAndroid)
+            // Echo from Android setStreamVolume(0) is absorbed
+            assertNull(s.onAndroid(0, true, a150))
+            // Unmuting back to bucket 7 restores exact 73/150
+            val u = s.onHarmony(1, VolumeSync.Kind.CHANGED, 0, 7, false)
+            assertEquals(VolumeSync.ToAndroid(73, false), u.toAndroid)
+            assertNull(s.onAndroid(73, false, a150))
+        }
+
+        // startupAndroidWins & resumeAndroidWins
+        run {
+            val s = VolumeSync()
+            s.reset(1)
+            assertNull(s.onAndroid(10, false, a150))
+            val r = s.onHarmony(1, VolumeSync.Kind.READY, 0, 7, false, h15)
+            assertNull(r.toAndroid)
+            assertEquals(VolumeSync.ToHarmony(1, 1, 1, false), r.toHarmony)
+            assertNull(s.onHarmony(1, VolumeSync.Kind.ACK, 1, 1, false).toAndroid)
+            // Changed in background to 120/150
+            val w = s.onResume(120, false, a150)
+            assertEquals(VolumeSync.ToHarmony(1, 2, 12, false), w)
+        }
+
+        // staleAck, rapidDrag, reverseImmediately
+        run {
+            val s = VolumeSync()
+            s.reset(1)
+            assertNull(s.onAndroid(50, false, a150))
+            assertNull(s.onHarmony(1, VolumeSync.Kind.READY, 0, 5, false, h15).toAndroid)
+            val w1 = s.onAndroid(100, false, a150)!!
+            val w2 = s.onAndroid(120, false, a150)!!
+            val w3 = s.onAndroid(20, false, a150)!!
+            assertEquals(VolumeSync.ToHarmony(1, 1, 10, false), w1)
+            assertEquals(VolumeSync.ToHarmony(1, 2, 12, false), w2)
+            assertEquals(VolumeSync.ToHarmony(1, 3, 2, false), w3)
+            // Stale ACK for seq 1/2 ignored; own CHANGED (tagged & untagged) for seq 3 absorbed
+            assertNull(s.onHarmony(1, VolumeSync.Kind.ACK, 1, 10, false).toAndroid)
+            assertNull(s.onHarmony(1, VolumeSync.Kind.ACK, 2, 12, false).toAndroid)
+            // Stale tagged CHANGED for seq 1 MUST NOT overwrite Android back to 100 or clear seq 3
+            assertNull(s.onHarmony(1, VolumeSync.Kind.CHANGED, 1, 10, false).toAndroid)
+            assertNull(s.onHarmony(1, VolumeSync.Kind.CHANGED, 3, 2, false).toAndroid)
+            assertNull(s.onHarmony(1, VolumeSync.Kind.ACK, 3, 2, false).toAndroid)
+            // Immediate reversal from HarmonyOS is NOT swallowed
+            assertEquals(VolumeSync.ToAndroid(100, false), s.onHarmony(1, VolumeSync.Kind.CHANGED, 0, 10, false).toAndroid)
+        }
+
+        // Bidirectional rapid race: HarmonyOS mute -> unmute absorbs delayed Android 0 echo
+        run {
+            val s = VolumeSync()
+            s.reset(1)
+            assertNull(s.onAndroid(73, false, a150))
+            assertNull(s.onHarmony(1, VolumeSync.Kind.READY, 0, 7, false, h15).toAndroid)
+            assertEquals(VolumeSync.ToAndroid(0, true), s.onHarmony(1, VolumeSync.Kind.CHANGED, 0, 0, true).toAndroid)
+            assertEquals(VolumeSync.ToAndroid(73, false), s.onHarmony(1, VolumeSync.Kind.CHANGED, 0, 7, false).toAndroid)
+            // Delayed Android callback for the intermediate mute (0) is absorbed without re-muting HarmonyOS
+            assertNull(s.onAndroid(0, true, a150))
+            assertNull(s.onAndroid(73, false, a150))
+        }
+
+        // Unmute does NOT restore stale lastNonZeroAndroid after unconfirmed Android change
+        run {
+            val s = VolumeSync()
+            s.reset(1)
+            assertNull(s.onAndroid(73, false, a150))
+            assertNull(s.onHarmony(1, VolumeSync.Kind.READY, 0, 7, false, h15).toAndroid)
+            assertEquals(VolumeSync.ToHarmony(1, 1, 12, false), s.onAndroid(120, false, a150))
+            assertEquals(VolumeSync.ToAndroid(0, true), s.onHarmony(1, VolumeSync.Kind.CHANGED, 0, 0, true).toAndroid)
+            // Unmuting to bucket 7 must map 7 -> 70, NOT restore stale 120 (bucket 12)
+            assertEquals(VolumeSync.ToAndroid(70, false), s.onHarmony(1, VolumeSync.Kind.CHANGED, 0, 7, false).toAndroid)
+        }
+
+        // CHANGED/ACK before READY is ignored so Android stays authoritative on restart
+        run {
+            val s = VolumeSync()
+            s.reset(2)
+            assertNull(s.onAndroid(40, false, a150))
+            assertNull(s.onHarmony(2, VolumeSync.Kind.CHANGED, 0, 14, false, VolumeSync.Range(0, 20)).toAndroid)
+            val ready = s.onHarmony(2, VolumeSync.Kind.READY, 0, 10, false, h15)
+            assertNull(ready.toAndroid)
+            assertEquals(VolumeSync.ToHarmony(2, 1, 4, false), ready.toHarmony)
+        }
+
+        // Stale ACK carrying a different range MUST NOT pollute harmonyRange
+        run {
+            val s = VolumeSync()
+            s.reset(1)
+            assertNull(s.onAndroid(50, false, a150))
+            assertNull(s.onHarmony(1, VolumeSync.Kind.READY, 0, 5, false, h15).toAndroid)
+            val w1 = s.onAndroid(100, false, a150)!!
+            val w2 = s.onAndroid(120, false, a150)!!
+            assertNull(s.onHarmony(1, VolumeSync.Kind.ACK, w1.seq, 50, false, VolumeSync.Range(0, 100)).toAndroid)
+            assertNull(s.onHarmony(1, VolumeSync.Kind.ACK, w2.seq, 12, false).toAndroid)
+            // HarmonyOS range is still 0..15, so 150 -> 15 (not 100)
+            assertEquals(VolumeSync.ToHarmony(1, 3, 15, false), s.onAndroid(150, false, a150))
+        }
+
+        // Mixed non-zero min range never maps unmuted minimum to mute (0)
+        run {
+            val nzA = VolumeSync.Range(1, 15)
+            val zH = VolumeSync.Range(0, 15)
+            assertEquals(1, VolumeSync.mapIndex(1, nzA, zH, mute = false))
+            assertEquals(0, VolumeSync.mapIndex(1, nzA, zH, mute = true))
+            assertEquals(2, VolumeSync.mapIndex(1, zH, nzA, mute = false))
+            assertEquals(1, VolumeSync.mapIndex(0, zH, nzA, mute = true))
+            val s = VolumeSync()
+            s.reset(1)
+            assertNull(s.onAndroid(1, false, nzA))
+            assertEquals(VolumeSync.ToHarmony(1, 1, 1, false), s.onHarmony(1, VolumeSync.Kind.READY, 0, 7, false, zH).toHarmony)
+        }
+
+        // duplicateNotification, setRejected, containerRestart, fixedVolume, routeChanged
+        run {
+            val s = VolumeSync()
+            s.reset(1)
+            assertNull(s.onAndroid(60, false, a150))
+            assertNull(s.onHarmony(1, VolumeSync.Kind.READY, 0, 6, false, h15).toAndroid)
+            assertNull(s.onAndroid(60, false, a150)) // duplicate
+            assertEquals(VolumeSync.ToHarmony(1, 1, 9, false), s.onAndroid(90, false, a150))
+            // ERROR clears pending without looping
+            assertNull(s.onHarmony(1, VolumeSync.Kind.ERROR, 1, 6, false).toHarmony)
+            assertNull(s.onHarmony(1, VolumeSync.Kind.ACK, 1, 9, false).toAndroid)
+            // Route change resets range and re-emits
+            assertEquals(VolumeSync.ToHarmony(1, 2, 12, false), s.onAndroid(20, false, a25))
+            // Fixed volume suppresses writes both ways
+            assertNull(s.onAndroid(20, false, a25, fixed = true))
+            assertNull(s.onHarmony(1, VolumeSync.Kind.CHANGED, 0, 3, false).toAndroid)
+            // Container restart ignores old session
+            s.reset(2)
+            assertNull(s.onHarmony(1, VolumeSync.Kind.CHANGED, 0, 14, false).toAndroid)
+            assertNull(s.onHarmony(1, VolumeSync.Kind.READY, 0, 7, false, h15).toHarmony)
+            // Android state preserved across reset so Android wins on new READY (fixed=false)
+            assertNull(s.onAndroid(20, false, a25, fixed = false))
+            assertEquals(VolumeSync.ToHarmony(2, 3, 12, false), s.onHarmony(2, VolumeSync.Kind.READY, 0, 7, false, h15).toHarmony)
+        }
+
+        // Non-zero min range
+        run {
+            val nzA = VolumeSync.Range(1, 15)
+            val nzH = VolumeSync.Range(1, 10)
+            assertEquals(1, VolumeSync.mapIndex(1, nzA, nzH))
+            assertEquals(10, VolumeSync.mapIndex(15, nzA, nzH))
+            val s = VolumeSync()
+            s.reset(1)
+            assertNull(s.onAndroid(1, false, nzA))
+            assertEquals(VolumeSync.ToHarmony(1, 1, 1, false), s.onHarmony(1, VolumeSync.Kind.READY, 0, 5, false, nzH).toHarmony)
+        }
+
+        // Exhaustive round-trip: A -> H -> ACK never drifts Android
+        for (aMax in listOf(15, 25, 100, 150)) {
+            val aR = VolumeSync.Range(0, aMax)
+            for (hMax in listOf(15, 100)) {
+                val hR = VolumeSync.Range(0, hMax)
+                for (a in 0..aMax) {
+                    val s = VolumeSync()
+                    s.reset(1)
+                    assertNull(s.onAndroid(a, a == 0, aR))
+                    val ready = s.onHarmony(1, VolumeSync.Kind.READY, 0, hMax / 2, false, hR)
+                    assertNull(ready.toAndroid, "READY must never overwrite Android ($a/$aMax vs $hMax)")
+                    val w = ready.toHarmony
+                    if (w != null) {
+                        assertEquals(w.value, VolumeSync.mapIndex(a, aR, hR))
+                        assertNull(s.onHarmony(1, VolumeSync.Kind.CHANGED, 0, w.value, w.mute).toAndroid)
+                        assertNull(s.onHarmony(1, VolumeSync.Kind.ACK, w.seq, w.value, w.mute).toAndroid)
+                    }
+                    assertNull(s.onAndroid(a, a == 0, aR), "Android $a/$aMax must not bounce")
+                }
+            }
+        }
+    }
 }
