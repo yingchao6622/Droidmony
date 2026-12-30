@@ -35,6 +35,8 @@ typedef struct {
   _Bool(*set)(void*,unsigned,unsigned,_Bool);
   unsigned(*get)(void*,unsigned);
   unsigned(*get_max)(void*);
+  _Bool(*is_auto)(void*);
+  _Bool(*set_auto)(void*,_Bool);
   int ready;
 } BrightApi;
 static int bright_init(BrightApi*a){
@@ -45,6 +47,8 @@ static int bright_init(BrightApi*a){
   a->set=(_Bool(*)(void*,unsigned,unsigned,_Bool))dlsym(l,"_ZN4OHOS15DisplayPowerMgr21DisplayPowerMgrClient13SetBrightnessEjjb");
   a->get=(unsigned(*)(void*,unsigned))dlsym(l,"_ZN4OHOS15DisplayPowerMgr21DisplayPowerMgrClient13GetBrightnessEj");
   a->get_max=(unsigned(*)(void*))dlsym(l,"_ZN4OHOS15DisplayPowerMgr21DisplayPowerMgrClient16GetMaxBrightnessEv");
+  a->is_auto=(_Bool(*)(void*))dlsym(l,"_ZN4OHOS15DisplayPowerMgr21DisplayPowerMgrClient22IsAutoAdjustBrightnessEv");
+  a->set_auto=(_Bool(*)(void*,_Bool))dlsym(l,"_ZN4OHOS15DisplayPowerMgr21DisplayPowerMgrClient20AutoAdjustBrightnessEb");
   if(!make||!a->set){ printf("msh_follow: no way to set the brightness\n"); a->set=0; return -1; }
   make(a->me);
   return 0;
@@ -70,7 +74,7 @@ static void*light(void*x){
   const char*p="/dev/msh/brightness";
   static BrightApi api;
   int in=inotify_init1(IN_CLOEXEC|IN_NONBLOCK),wd=-1,need_read=1;
-  int had=0,no=0,sock=-1,logged=0;
+  int had=0,no=0,sock=-1,logged=0,auto_off=0;
   unsigned last_b=0,max_b=255;
   for(;;){
     if(in>=0&&wd<0){ wd=inotify_add_watch(in,"/dev/msh",IN_CLOSE_WRITE|IN_MOVED_TO); if(wd>=0)need_read=1; }
@@ -93,6 +97,16 @@ static void*light(void*x){
       int n=l>0?(b[l]=0,atoi(b)):0;
       if(n>0&&n!=had){
         if(bright_init(&api)<0)return 0;
+        if(!auto_off&&api.set_auto){
+          if(!api.is_auto||api.is_auto(api.me)){
+            _Bool ok=api.set_auto(api.me,0);
+            printf("msh_follow: disable auto-brightness: %d\n",(int)ok);
+            fflush(stdout);
+            if(ok)auto_off=1;
+          } else {
+            auto_off=1;
+          }
+        }
         if(!api.set(api.me,(unsigned)n,0,0)){
           if(++no%30==1)printf("msh_follow: the brightness is not taken yet\n");
           sleep(1); continue;

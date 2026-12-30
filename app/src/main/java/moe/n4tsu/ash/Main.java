@@ -151,7 +151,7 @@ public class Main extends Activity implements SurfaceHolder.Callback, View.OnTou
     catch (Exception e) { android.util.Log.w("msh", "brightness", e); } }
   static int level = -1;
   void glow() { WindowManager.LayoutParams p = getWindow().getAttributes(); if (p.screenBrightness != glow) { p.screenBrightness = glow; getWindow().setAttributes(p); } }
-  static synchronized void follow() { if (glows) return; glows = true; Thread t = new Thread(() -> { while (true) { int v = brightness(); float g; synchronized (both) { g = glow = both.harmony(v, SystemClock.elapsedRealtime()); } if (v >= 0) android.util.Log.i("msh", "bright v=" + v + " glow=" + g); Main m = now; if (m != null) m.h.post(m::glow); SystemClock.sleep(16); /* it comes in many small steps */ } }, "brightness"); t.setDaemon(true); t.start(); }
+  static synchronized void follow() { if (glows) return; glows = true; Thread t = new Thread(() -> { while (true) { int v = brightness(); synchronized (both) { glow = both.harmony(v, SystemClock.elapsedRealtime()); } Main m = now; if (m != null) m.h.post(m::glow); SystemClock.sleep(16); /* it comes in many small steps */ } }, "brightness"); t.setDaemon(true); t.start(); }
   static volatile Main now; static int panelW, panelH, dots; static int whose; /* 1: this window's, 2: the page's */ static boolean seen; static final Object turnOf = new Object();
   Panel panel; int natural, pose = -1; OrientationEventListener orientation;
   void posture(int r) {
@@ -745,9 +745,6 @@ public class Main extends Activity implements SurfaceHolder.Callback, View.OnTou
           res = volSync.onHarmony(sess, k, seq, val, mute, hRange);
         }
         Main m = now;
-        if (k == droidmony.VolumeSync.Kind.READY || k == droidmony.VolumeSync.Kind.CHANGED || k == droidmony.VolumeSync.Kind.ERROR) {
-          android.util.Log.i("msh", "vol " + k + " s=" + sess + " q=" + seq + " " + val + "/" + max + " m=" + mute + " -> A=" + res.getToAndroid() + " H=" + res.getToHarmony());
-        }
         if (m != null && res.getToAndroid() != null) volPostAndroid(m, res.getToAndroid());
         if (res.getToHarmony() != null) volWriteHarmony(res.getToHarmony());
       }
