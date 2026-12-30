@@ -6,6 +6,8 @@
 #define VOL_MSHDISP "/dev/unix/socket/mshdisp"
 #define VOL_D_TYPE  18u
 #define VOL_D_HEAD  56u
+#define LIGHT_D_TYPE 15u
+#define LIGHT_FULL   57284u
 
 enum { VOL_READY = 1, VOL_ACK = 2, VOL_CHANGED = 3, VOL_ERROR = 4 };
 

@@ -7,6 +7,7 @@
 #include "wifi.h"
 #include "vol.h"
 static_assert(D_VOL==VOL_D_TYPE,"D_VOL mismatch");
+static_assert(D_LIGHT==LIGHT_D_TYPE,"D_LIGHT mismatch");
 static_assert(D_HEAD==VOL_D_HEAD,"D_HEAD mismatch");
 static_assert(sizeof(VolMsg)==32,"VolMsg size mismatch");
 #define J extern "C" __attribute__((visibility("default")))

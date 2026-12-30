@@ -30,10 +30,94 @@ static int linked(void){ struct ifreq r={0}; strcpy(r.ifr_name,"wlan0"); int s=s
 static int join(const char*ssid){ static int(*add)(const void*,int*),(*to)(int); if(!add){ void*l=lib("libwifi_sdk.z.so"); if(!l)return -1; add=(int(*)(const void*,int*))dlsym(l,"AddDeviceConfig"); to=(int(*)(int))dlsym(l,"ConnectTo"); if(!add||!to){ add=0; return -1; } }
   static Wifi w; memset(&w,0,sizeof w); strncpy(w.ssid,ssid,32); char t[24]="2"; value("/dev/msh/wifi","security",t,24); int s=atoi(t); w.security=s==0?0:s==4?3:s==6?6:2; if(s!=0&&s!=6)strcpy(w.key,"msh-no-password"); w.ipType=1; w.id=-1; int id=-1,e=add(&w,&id); if(!e)e=to(id); printf("msh_follow: a new Wi-Fi network: %d (as number %d)\n",e,id); fflush(stdout); return e; }
 static int data(int slot){ static long me[256]; static int(*set)(void*,int); if(!set){ void*l=lib("libtel_cellular_data_api.z.so"); if(!l)return -1; void(*make)(void*)=(void(*)(void*))dlsym(l,"_ZN4OHOS9Telephony18CellularDataClientC1Ev"); /* no such thing in a version: its fields start as zeros */ set=(int(*)(void*,int))dlsym(l,"_ZN4OHOS9Telephony18CellularDataClient28SetDefaultCellularDataSlotIdEi"); if(!set)return -1; if(make)make(me); } int e=set(me,slot); printf("msh_follow: mobile data on card %d: %d\n",slot+1,e); fflush(stdout); return e; }
-static int bright(unsigned n){ static long me[256]; static _Bool(*set)(void*,unsigned,unsigned,_Bool); if(!set){ void*l=lib("libdisplaymgr.z.so"); if(!l)return -1; void(*make)(void*)=(void(*)(void*))dlsym(l,"_ZN4OHOS15DisplayPowerMgr21DisplayPowerMgrClientC1Ev"); _Bool(*f)(void*,unsigned,unsigned,_Bool)=(_Bool(*)(void*,unsigned,unsigned,_Bool))dlsym(l,"_ZN4OHOS15DisplayPowerMgr21DisplayPowerMgrClient13SetBrightnessEjjb"); if(!make||!f){ printf("msh_follow: no way to set the brightness\n"); return -1; } make(me); set=f; } return set(me,n,0,0); }
-static void*light(void*x){ const char*p="/dev/msh/brightness"; int in=inotify_init1(IN_CLOEXEC),had=0,no=0; while(inotify_add_watch(in,p,IN_CLOSE_WRITE)<0)sleep(2);
-  for(;;){ char b[8]; int f=open(p,O_RDONLY|O_CLOEXEC); long l=f<0?-1:read(f,b,7); if(f>=0)close(f); int n=l>0?(b[l]=0,atoi(b)):0; if(n>0&&n!=had){ int e=bright((unsigned)n); if(e<0)return 0; if(!e){ if(++no%30==1)printf("msh_follow: the brightness is not taken yet\n"); sleep(1); continue; } if(!had)printf("msh_follow: brightness %d\n",n); had=n; no=0; }
-    struct inotify_event e; if(read(in,&e,sizeof e)<=0)sleep(1); } }
+typedef struct {
+  long me[256];
+  _Bool(*set)(void*,unsigned,unsigned,_Bool);
+  unsigned(*get)(void*,unsigned);
+  unsigned(*get_max)(void*);
+  int ready;
+} BrightApi;
+static int bright_init(BrightApi*a){
+  if(a->ready)return a->set?0:-1;
+  a->ready=1;
+  void*l=lib("libdisplaymgr.z.so"); if(!l)return -1;
+  void(*make)(void*)=(void(*)(void*))dlsym(l,"_ZN4OHOS15DisplayPowerMgr21DisplayPowerMgrClientC1Ev");
+  a->set=(_Bool(*)(void*,unsigned,unsigned,_Bool))dlsym(l,"_ZN4OHOS15DisplayPowerMgr21DisplayPowerMgrClient13SetBrightnessEjjb");
+  a->get=(unsigned(*)(void*,unsigned))dlsym(l,"_ZN4OHOS15DisplayPowerMgr21DisplayPowerMgrClient13GetBrightnessEj");
+  a->get_max=(unsigned(*)(void*))dlsym(l,"_ZN4OHOS15DisplayPowerMgr21DisplayPowerMgrClient16GetMaxBrightnessEv");
+  if(!make||!a->set){ printf("msh_follow: no way to set the brightness\n"); a->set=0; return -1; }
+  make(a->me);
+  return 0;
+}
+static int light_send(int*sock,uint32_t scaled){
+  if(*sock<0){
+    int s=socket(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0);
+    if(s<0)return -1;
+    struct sockaddr_un u; memset(&u,0,sizeof u); u.sun_family=AF_UNIX; strcpy(u.sun_path,VOL_MSHDISP);
+    if(connect(s,(struct sockaddr*)&u,offsetof(struct sockaddr_un,sun_path)+strlen(VOL_MSHDISP)+1)){ close(s); return -1; }
+    *sock=s;
+  }
+  uint8_t hdr[VOL_D_HEAD]; memset(hdr,0,sizeof hdr);
+  uint32_t type=LIGHT_D_TYPE;
+  memcpy(hdr,&type,sizeof type);
+  memcpy(hdr+4,&scaled,sizeof scaled);
+  ssize_t n; do n=send(*sock,hdr,sizeof hdr,MSG_NOSIGNAL); while(n<0&&errno==EINTR);
+  if(n!=(ssize_t)sizeof hdr){ close(*sock); *sock=-1; return -1; }
+  return 0;
+}
+static void*light(void*x){
+  (void)x;
+  const char*p="/dev/msh/brightness";
+  static BrightApi api;
+  int in=inotify_init1(IN_CLOEXEC|IN_NONBLOCK),wd=-1,need_read=1;
+  int had=0,no=0,sock=-1,logged=0;
+  unsigned last_b=0,max_b=255;
+  for(;;){
+    if(in>=0&&wd<0){ wd=inotify_add_watch(in,"/dev/msh",IN_CLOSE_WRITE|IN_MOVED_TO); if(wd>=0)need_read=1; }
+    int wrote=need_read; need_read=0;
+    if(in>=0){
+      char evbuf[512] __attribute__((aligned(8)));
+      ssize_t n;
+      while((n=read(in,evbuf,sizeof evbuf))>0){
+        for(ssize_t off=0;off<n;){
+          struct inotify_event*ev=(struct inotify_event*)(evbuf+off);
+          off+=(ssize_t)(sizeof(*ev)+ev->len);
+          if(ev->mask&IN_IGNORED)wd=-1;
+          if(ev->mask&IN_Q_OVERFLOW)wrote=1;
+          if(ev->len>0&&strcmp(ev->name,"brightness")==0)wrote=1;
+        }
+      }
+    }
+    if(wrote||had==0){
+      char b[16]; int f=open(p,O_RDONLY|O_CLOEXEC); long l=f<0?-1:read(f,b,sizeof b-1); if(f>=0)close(f);
+      int n=l>0?(b[l]=0,atoi(b)):0;
+      if(n>0&&n!=had){
+        if(bright_init(&api)<0)return 0;
+        if(!api.set(api.me,(unsigned)n,0,0)){
+          if(++no%30==1)printf("msh_follow: the brightness is not taken yet\n");
+          sleep(1); continue;
+        }
+        if(api.get_max){ unsigned mx=api.get_max(api.me); if(mx>0&&mx<=65535)max_b=mx; }
+        unsigned cur=(api.get)?api.get(api.me,0):(unsigned)n;
+        if(cur==0||cur>max_b)cur=(unsigned)n;
+        if(!had)printf("msh_follow: brightness %d (max %u)\n",n,max_b);
+        had=n; no=0; last_b=cur;
+        light_send(&sock,(uint32_t)((uint64_t)cur*LIGHT_FULL/max_b));
+      }
+    }
+    if(had>0&&api.get){
+      unsigned cur=api.get(api.me,0);
+      if(cur>0&&cur<=max_b&&cur!=last_b){
+        last_b=cur;
+        uint32_t scaled=(uint32_t)((uint64_t)cur*LIGHT_FULL/max_b);
+        light_send(&sock,scaled);
+        if(logged<8){ logged++; printf("msh_follow: harmony brightness %u/%u -> %u\n",cur,max_b,scaled); }
+      }
+    }
+    if(in>=0){ struct pollfd pfd={in,POLLIN,0}; poll(&pfd,1,200); }
+    else usleep(200000);
+  }
+}
 // ---- Volume sync (AudioSystemManager STREAM_MUSIC = 1 <-> Android via D_VOL & /dev/msh/volume) ----
 typedef struct {
   void*(*get_inst)(void);
