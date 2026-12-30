@@ -95,12 +95,16 @@ static constexpr int     RECLAIM_BATCH_MAX  = 16;
 static constexpr int64_t FG_RESCAN_MS       = 2000;
 static constexpr int64_t GPU_RETRY_MS       = 500;
 static constexpr int     GPU_RETRY_MAX      = 6;
+static constexpr int64_t GPU_ADAPT_MS       = 120;
+static constexpr long    GPU_BUSY_HIGH      = 55;
+static constexpr long    GPU_BUSY_LOW       = 15;
 static constexpr long    KGSL_IDLE_TARGET   = 200;
 static constexpr uint64_t RECLAIM_LOW_MEM_KB = 4UL * 1024 * 1024;
 
 static uid_t g_uid = 0;
 static pid_t g_host_pid = 0;
 static bool  g_has_uclamp = false;
+static bool  g_rt_ok = true;
 static bool  g_madvise_ok = true;
 static pid_t g_last_active_ui_pid = 0;
 static uint64_t g_last_active_ui_st = 0;
@@ -275,12 +279,19 @@ static void detect_cpu_topology() {
 struct GpuCtrl {
     bool available = false;
     char path[192] = {};
-    long boost_freq = 0;
+    long boost_freq_low = 0;
+    long boost_freq_mid = 0;
+    long boost_freq_high = 0;
     long prev_freq = 0;
     long written_freq = 0;
     bool boosted = false;
+    bool ownership_lost = false;
     int  restore_retries = 0;
     int64_t next_retry_ms = 0;
+
+    bool busy_avail = false;
+    char busy_path[128] = {};
+    int64_t next_adapt_ms = 0;
 
     bool idle_avail = false;
     char idle_path[128] = {};
@@ -291,6 +302,25 @@ struct GpuCtrl {
     int64_t idle_next_retry_ms = 0;
 };
 static GpuCtrl g_gpu;
+
+static long pick_freq_pct(const long *list, int cnt, int pct) {
+    long want = list[cnt - 1] * pct / 100;
+    for (int i = 0; i < cnt; i++)
+        if (list[i] >= want) return list[i];
+    return list[cnt - 1];
+}
+
+static long read_gpu_busy() {
+    if (!g_gpu.busy_avail) return -1;
+    char buf[64];
+    if (read_file_buf(g_gpu.busy_path, buf, sizeof(buf)) <= 0) return -1;
+    char *p = buf;
+    while (*p && isspace((unsigned char)*p)) p++;
+    char *end = nullptr;
+    long v = strtol(p, &end, 10);
+    if (end == p || v < 0 || v > 100) return -1;
+    return v;
+}
 
 static bool try_gpu_dir(const char *dir_path) {
     char min_p[192], avail_p[192];
@@ -312,11 +342,10 @@ static bool try_gpu_dir(const char *dir_path) {
     for (int i = 0; i < cnt; i++)
         for (int j = i + 1; j < cnt; j++)
             if (list[j] < list[i]) { long t = list[i]; list[i] = list[j]; list[j] = t; }
-    long want = list[cnt - 1] * 65 / 100;
-    long chosen = list[cnt - 1];
-    for (int i = 0; i < cnt; i++) if (list[i] >= want) { chosen = list[i]; break; }
     snprintf(g_gpu.path, sizeof(g_gpu.path), "%s", min_p);
-    g_gpu.boost_freq = chosen;
+    g_gpu.boost_freq_low  = pick_freq_pct(list, cnt, 45);
+    g_gpu.boost_freq_mid  = pick_freq_pct(list, cnt, 65);
+    g_gpu.boost_freq_high = pick_freq_pct(list, cnt, 75);
     g_gpu.available = true;
     return true;
 }
@@ -327,6 +356,13 @@ static void detect_gpu() {
     if (read_long_file(idle_p, &idle_cur) && idle_cur > 0) {
         snprintf(g_gpu.idle_path, sizeof(g_gpu.idle_path), "%s", idle_p);
         g_gpu.idle_avail = true;
+    }
+    const char *busy_p = "/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage";
+    snprintf(g_gpu.busy_path, sizeof(g_gpu.busy_path), "%s", busy_p);
+    g_gpu.busy_avail = true;
+    if (read_gpu_busy() < 0) {
+        g_gpu.busy_avail = false;
+        g_gpu.busy_path[0] = '\0';
     }
     if (try_gpu_dir("/sys/class/kgsl/kgsl-3d0/devfreq")) return;
     DIR *d = opendir("/sys/class/devfreq");
@@ -386,23 +422,69 @@ static void gpu_set_idle_guard(bool on) {
     }
 }
 
-static void gpu_set_boost(bool on) {
-    if (!g_gpu.available) return;
-    if (on) {
-        if (g_gpu.boosted) { g_gpu.restore_retries = 0; g_gpu.next_retry_ms = 0; return; }
+static void gpu_set_boost(bool on);
+
+static void gpu_apply_freq(long target) {
+    if (!g_gpu.available || target <= 0 || g_gpu.ownership_lost) return;
+    if (!g_gpu.boosted) {
         long cur = 0;
-        if (!read_long_file(g_gpu.path, &cur) || g_gpu.boost_freq <= cur) return;
+        if (!read_long_file(g_gpu.path, &cur) || target <= cur) return;
         char val[32];
-        snprintf(val, sizeof(val), "%ld", g_gpu.boost_freq);
+        snprintf(val, sizeof(val), "%ld", target);
         if (write_file_str(g_gpu.path, val)) {
             g_gpu.prev_freq = cur;
-            g_gpu.written_freq = g_gpu.boost_freq;
+            g_gpu.written_freq = target;
             g_gpu.boosted = true;
             g_gpu.restore_retries = 0;
             g_gpu.next_retry_ms = 0;
         }
+        return;
+    }
+    if (target == g_gpu.written_freq) {
+        g_gpu.restore_retries = 0;
+        g_gpu.next_retry_ms = 0;
+        return;
+    }
+    long cur = 0;
+    if (!read_long_file(g_gpu.path, &cur)) return;
+    if (cur != g_gpu.written_freq) {
+        g_gpu.boosted = false;
+        g_gpu.ownership_lost = true;
+        g_gpu.restore_retries = 0;
+        g_gpu.next_retry_ms = 0;
+        g_gpu.next_adapt_ms = 0;
+        return;
+    }
+    if (target <= g_gpu.prev_freq) {
+        gpu_set_boost(false);
+        return;
+    }
+    char val[32];
+    snprintf(val, sizeof(val), "%ld", target);
+    if (write_file_str(g_gpu.path, val)) {
+        g_gpu.written_freq = target;
+        g_gpu.restore_retries = 0;
+        g_gpu.next_retry_ms = 0;
+    }
+}
+
+static void gpu_set_boost(bool on) {
+    if (!g_gpu.available) return;
+    if (on) {
+        g_gpu.ownership_lost = false;
+        g_gpu.restore_retries = 0;
+        g_gpu.next_retry_ms = 0;
+        long target = g_gpu.boost_freq_mid;
+        if (g_gpu.busy_avail) {
+            long busy = read_gpu_busy();
+            target = (busy >= GPU_BUSY_HIGH) ? g_gpu.boost_freq_high : g_gpu.boost_freq_low;
+        }
+        gpu_apply_freq(target);
+        if (g_gpu.busy_avail && !g_gpu.ownership_lost)
+            g_gpu.next_adapt_ms = now_ms() + GPU_ADAPT_MS;
     } else {
-        if (!g_gpu.boosted) return;
+        g_gpu.next_adapt_ms = 0;
+        if (!g_gpu.boosted) { g_gpu.ownership_lost = false; return; }
         long cur = 0;
         if (!read_long_file(g_gpu.path, &cur)) {
             if (++g_gpu.restore_retries <= GPU_RETRY_MAX) g_gpu.next_retry_ms = now_ms() + GPU_RETRY_MS;
@@ -411,6 +493,7 @@ static void gpu_set_boost(bool on) {
         }
         if (cur != g_gpu.written_freq) {
             g_gpu.boosted = false;
+            g_gpu.ownership_lost = true;
             g_gpu.restore_retries = 0;
             g_gpu.next_retry_ms = 0;
             return;
@@ -421,6 +504,7 @@ static void gpu_set_boost(bool on) {
             long verify = 0;
             if (read_long_file(g_gpu.path, &verify) && verify == g_gpu.prev_freq) {
                 g_gpu.boosted = false;
+                g_gpu.ownership_lost = false;
                 g_gpu.restore_retries = 0;
                 g_gpu.next_retry_ms = 0;
                 return;
@@ -429,6 +513,26 @@ static void gpu_set_boost(bool on) {
         if (++g_gpu.restore_retries <= GPU_RETRY_MAX) g_gpu.next_retry_ms = now_ms() + GPU_RETRY_MS;
         else { g_gpu.boosted = false; g_gpu.restore_retries = 0; g_gpu.next_retry_ms = 0; }
     }
+}
+
+static void gpu_adapt_step() {
+    if (!g_gpu.available || !g_gpu.busy_avail || g_gpu.ownership_lost) {
+        g_gpu.next_adapt_ms = 0;
+        return;
+    }
+    long busy = read_gpu_busy();
+    if (busy < 0) {
+        g_gpu.next_adapt_ms = 0;
+        return;
+    }
+    if (busy >= GPU_BUSY_HIGH) {
+        gpu_apply_freq(g_gpu.boost_freq_high);
+    } else if (busy <= GPU_BUSY_LOW) {
+        if (g_gpu.boosted) gpu_set_boost(false);
+    } else {
+        gpu_apply_freq(g_gpu.boost_freq_low);
+    }
+    g_gpu.next_adapt_ms = g_gpu.ownership_lost ? 0 : (now_ms() + GPU_ADAPT_MS);
 }
 
 // ---- Thread tracking with full save/restore ----
@@ -442,6 +546,7 @@ struct TrackedThread {
     cpu_set_t orig_mask;
     Tier tier;
     bool high_prio;   // true = Prime-core EAS steering (CRIT render/input or active FG OHOS app)
+    bool rt;          // true = optional lightweight SCHED_FIFO(1) for ultra-short core threads
     bool applied_burst;
     uint64_t seen_gen;
 };
@@ -541,27 +646,51 @@ static void apply_tracked(TrackedThread *t, bool burst) {
     attr.size = sizeof(attr);
     const cpu_set_t *mask = &g_big_mask;
 
+    bool sched_ok = true;
     if (t->tier == TIER_CRIT || t->tier == TIER_UI) {
-        if (orig_rt) {
-            attr.sched_flags = SCHED_FLAG_KEEP_POLICY | SCHED_FLAG_KEEP_PARAMS;
-        } else {
-            attr.sched_policy = SCHED_OTHER;
-            attr.sched_nice = (t->tier == TIER_CRIT) ? (t->high_prio ? -12 : -8)
-                                                     : (t->high_prio ? -10 : -6);
-            attr.sched_flags = SCHED_FLAG_RESET_ON_FORK;
-        }
-        if (g_has_uclamp) {
-            attr.sched_flags |= SCHED_FLAG_UTIL_CLAMP_MIN | SCHED_FLAG_UTIL_CLAMP_MAX;
-            if (t->high_prio) {
-                // EAS Prime-core steering for critical render/input & active foreground OHOS app
-                attr.sched_util_min = burst ? 768 : 384;
-            } else if (t->tier == TIER_CRIT) {
-                attr.sched_util_min = burst ? 512 : 256;
-            } else {
-                // Persistent system UI (foundation/sceneboard/host RenderThread)
-                attr.sched_util_min = burst ? 512 : 256;
+        bool applied_rt = false;
+        if (burst && t->tier == TIER_CRIT && t->rt && !orig_rt && g_rt_ok) {
+            k_sched_attr rt_attr = {};
+            rt_attr.size = sizeof(rt_attr);
+            rt_attr.sched_policy = SCHED_FIFO;
+            rt_attr.sched_priority = 1;
+            rt_attr.sched_flags = SCHED_FLAG_RESET_ON_FORK;
+            if (g_has_uclamp) {
+                rt_attr.sched_flags |= SCHED_FLAG_UTIL_CLAMP_MIN | SCHED_FLAG_UTIL_CLAMP_MAX;
+                rt_attr.sched_util_min = burst ? 768 : 384;
+                rt_attr.sched_util_max = 1024;
             }
-            attr.sched_util_max = 1024;
+            if (k_sched_setattr(t->tid, &rt_attr) == 0) {
+                applied_rt = true;
+            } else if (errno == ESRCH) {
+                return;
+            } else if (errno == EPERM || errno == EINVAL) {
+                g_rt_ok = false;
+            }
+        }
+        if (!applied_rt) {
+            if (orig_rt) {
+                attr.sched_flags = SCHED_FLAG_KEEP_POLICY | SCHED_FLAG_KEEP_PARAMS;
+            } else {
+                attr.sched_policy = SCHED_OTHER;
+                attr.sched_nice = (t->tier == TIER_CRIT) ? (t->high_prio ? -12 : -8)
+                                                         : (t->high_prio ? -10 : -6);
+                attr.sched_flags = SCHED_FLAG_RESET_ON_FORK;
+            }
+            if (g_has_uclamp) {
+                attr.sched_flags |= SCHED_FLAG_UTIL_CLAMP_MIN | SCHED_FLAG_UTIL_CLAMP_MAX;
+                if (t->high_prio) {
+                    // EAS Prime-core steering for critical render/input & active foreground OHOS app
+                    attr.sched_util_min = burst ? 768 : 384;
+                } else if (t->tier == TIER_CRIT) {
+                    attr.sched_util_min = burst ? 512 : 256;
+                } else {
+                    // Persistent system UI (foundation/sceneboard/host RenderThread)
+                    attr.sched_util_min = burst ? 512 : 256;
+                }
+                attr.sched_util_max = 1024;
+            }
+            if (k_sched_setattr(t->tid, &attr) != 0 && errno != ESRCH) sched_ok = false;
         }
         mask = &g_big_mask;
     } else if (t->tier == TIER_INACTIVE_UI) {
@@ -574,6 +703,7 @@ static void apply_tracked(TrackedThread *t, bool burst) {
             attr.sched_util_max = 512;
         }
         mask = &g_little_mask;
+        if (k_sched_setattr(t->tid, &attr) != 0 && errno != ESRCH) sched_ok = false;
     } else if (t->tier == TIER_BG) {
         if (orig_rt) return;
         attr.sched_policy = SCHED_OTHER;
@@ -584,11 +714,11 @@ static void apply_tracked(TrackedThread *t, bool burst) {
             attr.sched_util_max = 307;
         }
         mask = &g_little_mask;
+        if (k_sched_setattr(t->tid, &attr) != 0 && errno != ESRCH) sched_ok = false;
     } else return;
 
-    k_sched_setattr(t->tid, &attr);
     sched_setaffinity(t->tid, sizeof(cpu_set_t), mask);
-    t->applied_burst = burst;
+    if (sched_ok) t->applied_burst = burst;
 }
 
 static void update_burst(bool burst) {
@@ -858,11 +988,21 @@ static bool is_crit_thread(const char *ohos, const char *tcomm, bool is_main) {
     return false;
 }
 
+static bool is_rt_thread(const char *ohos, const char *tcomm, bool is_main) {
+    if (strcmp(ohos, "render_service") == 0)
+        return has_prefix(tcomm, "VSync") || has_prefix(tcomm, "RSHardware");
+    if (strcmp(ohos, "composer_host") == 0 || strcmp(ohos, "multimodalinput") == 0)
+        return is_main;
+    return false;
+}
+
 static bool is_ui_thread(const char *tcomm) {
     return has_prefix(tcomm, "RSRender") || has_prefix(tcomm, "RSUniRender") ||
            has_prefix(tcomm, "RSHardware") || has_prefix(tcomm, "1.ui") ||
            has_prefix(tcomm, "1.raster") || strcmp(tcomm, "RenderThread") == 0 ||
-           has_prefix(tcomm, "ArkTS");
+           has_prefix(tcomm, "ArkTS") || has_prefix(tcomm, "zink") ||
+           has_prefix(tcomm, "gallium") || has_prefix(tcomm, "VSync") ||
+           strcmp(tcomm, "vsync") == 0;
 }
 
 static Tier classify_ohos(const char *comm, const char *cmd, size_t cmdlen, char *out_name, size_t cap) {
@@ -885,8 +1025,14 @@ static Tier classify_ohos(const char *comm, const char *cmd, size_t cmdlen, char
         strcmp(name, "audio_host") == 0 || strcmp(name, "audio_server") == 0)
         return TIER_CRIT;
     if (strcmp(name, "hilogd") == 0 || strcmp(name, "hiview") == 0 ||
+        strcmp(name, "hiviewdfx") == 0 || strcmp(name, "hisysevent") == 0 ||
         strcmp(name, "faultloggerd") == 0 || strcmp(name, "hidumper_servic") == 0 ||
-        strcmp(name, "hianalytics") == 0)
+        strcmp(name, "hianalytics") == 0 || strcmp(name, "bytrace") == 0 ||
+        strcmp(name, "hitrace") == 0 || strcmp(name, "hiprofiler") == 0 ||
+        strcmp(name, "cloudfiledaemon") == 0 || strcmp(name, "backup_sa") == 0 ||
+        strcmp(name, "update_service") == 0 || strcmp(name, "oaid_service") == 0 ||
+        strcmp(name, "ad_service") == 0 || strcmp(name, "stats_service") == 0 ||
+        strcmp(name, "battery_stats") == 0)
         return TIER_BG;
     if (strcmp(name, "foundation") == 0 || strcmp(name, "appspawn") == 0 ||
         strcmp(name, "nwebspawn") == 0 || strcmp(name, "sceneboard") == 0 ||
@@ -922,7 +1068,7 @@ static void scan_and_apply(bool burst) {
                     uint64_t st = 0;
                     if (!read_stat_info(g_host_pid, tid, nullptr, &st)) continue;
                     if (auto *t = find_or_create_tracked(g_host_pid, tid, st)) {
-                        t->tier = TIER_UI; t->high_prio = false; t->seen_gen = g_scan_gen;
+                        t->tier = TIER_UI; t->high_prio = false; t->rt = false; t->seen_gen = g_scan_gen;
                         apply_tracked(t, burst);
                     }
                 }
@@ -1013,13 +1159,18 @@ static void scan_and_apply(bool burst) {
             if ((eff_tier == TIER_UI || eff_tier == TIER_INACTIVE_UI) && !ui_thr) continue;
 
             bool high = false;
-            if (eff_tier == TIER_CRIT) high = is_crit_thread(pi.name, tcomm, is_main);
-            else if (eff_tier == TIER_UI && pi.pid == active_ui_pid) high = ui_thr;
+            bool rt = false;
+            if (eff_tier == TIER_CRIT) {
+                high = is_crit_thread(pi.name, tcomm, is_main);
+                rt = is_rt_thread(pi.name, tcomm, is_main);
+            } else if (eff_tier == TIER_UI && pi.pid == active_ui_pid) {
+                high = ui_thr;
+            }
 
             uint64_t tst = 0;
             if (!read_stat_info(pi.pid, tid, nullptr, &tst)) continue;
             if (auto *t = find_or_create_tracked(pi.pid, tid, tst)) {
-                t->tier = eff_tier; t->high_prio = high; t->seen_gen = g_scan_gen;
+                t->tier = eff_tier; t->high_prio = high; t->rt = rt; t->seen_gen = g_scan_gen;
                 apply_tracked(t, burst);
             }
         }
@@ -1153,6 +1304,9 @@ int main(int argc, char **argv) {
             gpu_set_boost(false);
             update_burst(false);
         }
+        if (fg && burst && g_gpu.busy_avail && g_gpu.next_adapt_ms > 0 && now >= g_gpu.next_adapt_ms) {
+            gpu_adapt_step();
+        }
         if (g_gpu.boosted && (!fg || !burst) && g_gpu.next_retry_ms > 0 && now >= g_gpu.next_retry_ms) {
             gpu_set_boost(false);
         }
@@ -1185,8 +1339,9 @@ int main(int argc, char **argv) {
         };
         if (fg) clamp_to(next_scan);
         if (burst) clamp_to(burst_until);
-        if (g_gpu.boosted && g_gpu.next_retry_ms > 0) clamp_to(g_gpu.next_retry_ms);
-        if (g_gpu.idle_boosted && g_gpu.idle_next_retry_ms > 0) clamp_to(g_gpu.idle_next_retry_ms);
+        if (fg && burst && g_gpu.next_adapt_ms > 0) clamp_to(g_gpu.next_adapt_ms);
+        if (g_gpu.boosted && (!fg || !burst) && g_gpu.next_retry_ms > 0) clamp_to(g_gpu.next_retry_ms);
+        if (g_gpu.idle_boosted && !fg && g_gpu.idle_next_retry_ms > 0) clamp_to(g_gpu.idle_next_retry_ms);
         if (!fg && freeze_at > 0) clamp_to(freeze_at);
         if (!fg && reclaim_at > 0) clamp_to(reclaim_at);
         if (!fg && g_reclaim_running) clamp_to(now_ms() + RECLAIM_STEP_MS);
